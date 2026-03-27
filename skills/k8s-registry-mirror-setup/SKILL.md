@@ -76,8 +76,8 @@ Edit `/opt/harbor/docker-compose.yml` and add to each service:
 services:
   core:
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
 ```
 

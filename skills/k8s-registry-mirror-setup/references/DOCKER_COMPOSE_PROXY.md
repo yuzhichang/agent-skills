@@ -30,8 +30,8 @@ services:
     restart: always
     # Add proxy environment variables
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
     # ... rest of core configuration
 
@@ -41,8 +41,8 @@ services:
     restart: always
     # Add proxy environment variables
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registryctl
     # ... rest of registry configuration
 
@@ -54,8 +54,8 @@ services:
     restart: always
     # Add proxy environment variables
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry
     # ... rest of registryctl configuration
 
@@ -67,8 +67,8 @@ services:
     restart: always
     # Add proxy environment variables
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
     # ... rest of jobservice configuration
 ```
@@ -144,8 +144,8 @@ docker exec harbor-jobservice env | grep -i proxy
 
 **Expected output:**
 ```
-HTTP_PROXY=http://192.168.1.29:7890
-HTTPS_PROXY=http://192.168.1.29:7890
+HTTP_PROXY=http://192.168.1.96:7890
+HTTPS_PROXY=http://192.168.1.96:7890
 NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
 ```
 
@@ -188,7 +188,7 @@ curl -s -u "admin:Harbor12345" \
 **Checks:**
 1. Verify proxy is reachable:
    ```bash
-   curl -x http://192.168.1.29:7890 https://registry-1.docker.io/v2/
+   curl -x http://192.168.1.96:7890 https://registry-1.docker.io/v2/
    ```
 
 2. Check proxy allows traffic from Harbor server IP
@@ -251,8 +251,8 @@ services:
     image: goharbor/registry-photon:v2.12.4
     container_name: registry
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registryctl
 
   registryctl:
@@ -261,8 +261,8 @@ services:
     env_file:
       - ./common/config/registryctl/env
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry
 
   postgresql:
@@ -276,8 +276,8 @@ services:
     env_file:
       - ./common/config/core/env
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
 
   portal:
@@ -291,8 +291,8 @@ services:
     env_file:
       - ./common/config/jobservice/env
     environment:
-      - HTTP_PROXY=http://192.168.1.29:7890
-      - HTTPS_PROXY=http://192.168.1.29:7890
+      - HTTP_PROXY=http://192.168.1.96:7890
+      - HTTPS_PROXY=http://192.168.1.96:7890
       - NO_PROXY=localhost,127.0.0.1,core,redis,postgresql,jobservice,portal,proxy,log,registry,registryctl
 
   redis:

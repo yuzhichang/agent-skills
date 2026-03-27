@@ -96,8 +96,8 @@ ssh inf51 "docker run -d \
   --name quay-mirror \
   --restart always \
   -p 5501:5501 \
-  -e HTTP_PROXY=http://192.168.1.29:7890 \
-  -e HTTPS_PROXY=http://192.168.1.29:7890 \
+  -e HTTP_PROXY=http://192.168.1.96:7890 \
+  -e HTTPS_PROXY=http://192.168.1.96:7890 \
   -e NO_PROXY=127.0.0.1,localhost,192.168.1.51 \
   -v /data/quay-mirror/config.yml:/etc/docker/registry/config.yml \
   -v /data/quay-mirror/data:/var/lib/registry \
@@ -162,8 +162,8 @@ ssh inf51 "docker run -d \
   --name ghcr-mirror \
   --restart always \
   -p 5502:5502 \
-  -e HTTP_PROXY=http://192.168.1.29:7890 \
-  -e HTTPS_PROXY=http://192.168.1.29:7890 \
+  -e HTTP_PROXY=http://192.168.1.96:7890 \
+  -e HTTPS_PROXY=http://192.168.1.96:7890 \
   -e NO_PROXY=127.0.0.1,localhost,192.168.1.51 \
   -v /data/ghcr-mirror/config.yml:/etc/docker/registry/config.yml \
   -v /data/ghcr-mirror/data:/var/lib/registry \
@@ -378,8 +378,8 @@ ssh inf51 "docker run -d \
   --name docker-hub-mirror \
   --restart always \
   -p 5500:5500 \
-  -e HTTP_PROXY=http://192.168.1.29:7890 \
-  -e HTTPS_PROXY=http://192.168.1.29:7890 \
+  -e HTTP_PROXY=http://192.168.1.96:7890 \
+  -e HTTPS_PROXY=http://192.168.1.96:7890 \
   -e NO_PROXY=127.0.0.1,localhost,192.168.1.51 \
   -v /data/docker-registry/config.yml:/etc/docker/registry/config.yml \
   -v /data/docker-registry/data:/var/lib/registry \
@@ -557,8 +557,8 @@ Caches in project "docker-hub-cache"
 **1. Configure Harbor proxy (in harbor.yml):**
 ```yaml
 proxy:
-  http_proxy: http://192.168.1.29:7890
-  https_proxy: http://192.168.1.29:7890
+  http_proxy: http://192.168.1.96:7890
+  https_proxy: http://192.168.1.96:7890
   no_proxy: 127.0.0.1,localhost,192.168.1.51,core,redis,mysql,jobservice,registry,registryctl,portal,log,trivy
   components:
     - core
@@ -801,7 +801,7 @@ curl -s -u "admin:Harbor12345" \
   "http://192.168.1.51/api/v2.0/registries" | python3 -m json.tool
 
 # Test connectivity from Harbor core
-ssh inf51 "docker exec harbor-core curl -I -x http://192.168.1.29:7890 https://registry-1.docker.io/v2/"
+ssh inf51 "docker exec harbor-core curl -I -x http://192.168.1.96:7890 https://registry-1.docker.io/v2/"
 ```
 
 **Problem: Manifest not found**
