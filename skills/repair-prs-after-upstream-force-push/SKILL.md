@@ -25,7 +25,7 @@ Do **not** use this skill if:
 ## Core insight (the rule that makes everything else work)
 
 ```bash
-rtk git log --oneline --left-right upstream/main...<pr-branch>
+git log --oneline --left-right upstream/main...<pr-branch>
 ```
 
 Read the output:
@@ -44,6 +44,52 @@ This works because:
 
 Commit counts and merge-base are supporting context only. **Title duplication is the deciding signal.**
 
+### False-positive guard for generic titles
+
+The title-dedup rule is highly reliable when squash titles are identifying (for example, include PR numbers).
+For very generic repeated titles such as `fix lint`, `update dependencies`, or `wip`, treat overlap as a
+**manual-review checkpoint** before dropping:
+
+1. Compare the candidate `>`-side commit diff to the matching `<`-side commit diff.
+2. If the diffs are materially the same, keep the default behavior (drop as pollution).
+3. If the diffs differ meaningfully, preserve the `>`-side commit and mark the PR for manual handling notes.
+
+This guard prevents accidental removal of legitimate author work that happens to share a common title.
+
+### Decision model: title first, content second
+
+Use a two-layer model so the workflow stays mechanical at scale without giving up safety:
+
+1. **Primary classifier (default):** title-dedup on `<` and `>` sides.
+2. **Secondary verifier (targeted):** content-dedup only for ambiguous overlaps.
+
+Apply content-dedup when at least one of these holds:
+
+- Duplicated title is generic (`fix lint`, `wip`, `update dependencies`, etc.).
+- The PR author explicitly claims meaningful new work under a repeated title.
+- The overlap count is low but the business impact of a mistaken drop is high.
+
+Keep the process deterministic by recording in notes whether the duplicated title was resolved by
+`TITLE-ONLY` or `CONTENT-VERIFIED`.
+
+### Content-dedup quick check (targeted)
+
+For one duplicated title pair (`<sha_main>` vs `>sha_pr`), compare stable patch identity first:
+
+```bash
+left_patch_id="$(git show <sha_main> | git patch-id --stable | awk '{print $1}')"
+right_patch_id="$(git show <sha_pr> | git patch-id --stable | awk '{print $1}')"
+
+if [ "$left_patch_id" = "$right_patch_id" ]; then
+	echo "same content -> safe to drop >-side commit"
+else
+	echo "different content -> keep >-side commit and mark CONTENT-VERIFIED"
+fi
+```
+
+If patch IDs differ but you still suspect semantic equivalence (for example after heavy conflict
+resolution), run a manual diff review before deciding.
+
 ## Global constraints (do not violate)
 
 These apply to the entire workstream:
@@ -53,6 +99,7 @@ These apply to the entire workstream:
 - Do **not** add labels.
 - Do **not** use heuristics to skip scan coverage — every open `base=main` PR must be classified.
 - Do **not** preserve polluted merge commits from the old `main` lineage in a repaired branch.
+- If conflict resolution requires creating a **new** commit during repair, set that commit's author to the original PR author, not the repair operator.
 - Do **not** start a push for one PR and switch branches before the push fully exits.
 
 ## Exhaustive scan (no shortcuts)
@@ -60,7 +107,7 @@ These apply to the entire workstream:
 Use **paginated GitHub REST**, not `gh pr list --limit`:
 
 ```bash
-rtk gh api repos/<owner>/<repo>/pulls --paginate -X GET -f state=open
+gh api repos/<owner>/<repo>/pulls --paginate -X GET -f state=open
 ```
 
 `gh pr list --limit 200` can silently miss lower-numbered open PRs in some repository states. The REST endpoint with `--paginate` is the only reliable inventory source.
@@ -73,6 +120,37 @@ For each returned PR:
 4. Record the result.
 
 Do not stop at a PR-number threshold. Do not stop after sampling. Do not assume old PRs are safe.
+
+### Optional automation for title overlap detection
+
+Use this snippet during **Inspect** to reduce visual fatigue when many PRs must be classified:
+
+```bash
+# Usage: ./classify-by-title.sh <pr-branch>
+#!/usr/bin/env bash
+set -euo pipefail
+
+branch="$1"
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+
+git log --oneline --left-right upstream/main..."$branch" \
+	| sed -E 's/^[<>] //' \
+	| tee "$tmpdir/all.txt" >/dev/null
+
+git log --oneline --left-right upstream/main..."$branch" \
+	| awk '/^</ {sub(/^< /, ""); sub(/^[0-9a-f]+ /, ""); print}' \
+	| sort -u > "$tmpdir/left_titles.txt"
+
+git log --oneline --left-right upstream/main..."$branch" \
+	| awk '/^>/ {sub(/^> /, ""); sub(/^[0-9a-f]+ /, ""); print}' \
+	| sort -u > "$tmpdir/right_titles.txt"
+
+echo "== duplicated titles (possible AFFECTED signal) =="
+comm -12 "$tmpdir/left_titles.txt" "$tmpdir/right_titles.txt" || true
+```
+
+If duplicated titles are only generic strings, apply the manual-review checkpoint above before dropping commits.
 
 ## Serial execution rule (worktree hygiene)
 
@@ -101,20 +179,31 @@ The keep / drop rule from the left-right log:
 
 ```bash
 # 1. Fetch current upstream
-rtk git fetch upstream
+git fetch upstream
 
-# 2. Fetch the PR branch locally
-rtk git fetch <fork-url> <headRefName>:scan/pr-<number>
+# 2. Add the PR source fork as a named remote
+git remote add pr-<number> <fork-url>
 
-# 3. Inspect
-rtk git log --oneline --left-right upstream/main...scan/pr-<number>
+# 3. Fetch the PR branch locally from that remote
+git fetch pr-<number> <headRefName>:<localRefName>
 
-# 4. Rebuild — clean branch on top of current upstream/main
-rtk git switch -C repair-pr-<number> upstream/main
-rtk git cherry-pick <kept-commit-1> <kept-commit-2> ...
+# 3a. Optional: derive remote inputs directly from API fields (no manual copy)
+# fork-url := head.repo.ssh_url
+# headRefName := head.ref
+# localRefName := any disposable local ref name, for example refs/tmp/pr-<number>
 
-# 5. Force-push with lease (CRITICAL: pin expected remote SHA)
-rtk git push --force-with-lease=<branch>:<expected-remote-sha> <fork-url> HEAD:<branch>
+# 3b. Optional: GitHub CLI shortcut (safe when running strictly serially)
+gh pr checkout <number>
+
+# 4. Inspect
+git log --oneline --left-right upstream/main...<localRefName>
+
+# 5. Rebuild — clean branch on top of current upstream/main
+git switch -C repair-pr-<number> upstream/main
+git cherry-pick <kept-commit-1> <kept-commit-2> ...
+
+# 6. Force-push with lease back to the source branch on that remote (CRITICAL: pin expected remote SHA)
+git push --force-with-lease=<headRefName>:<expected-remote-sha> pr-<number> HEAD:<headRefName>
 ```
 
 Only after the push exits may the next PR begin.
@@ -142,7 +231,7 @@ If an affected PR cannot be directly repaired by us, classify it as one of:
 | `ALREADY CLEAN` | Title dedup found no overlap. No action needed. |
 | `REPAIRED / PUSHED` | Rebuilt branch pushed successfully. Record the new clean head SHA. |
 | `AUTHOR-FOLLOW-UP` | Branch is not writable by us, or owner-responsibility by explicit instruction. |
-| `BLOCKED` | Rebuilt branch exists locally, but GitHub permissions prevent restoring the source branch. |
+| `BLOCKED` | Rebuilt branch exists locally, but GitHub permissions prevent restoring the source branch (most commonly: maintainer edit disabled by author on a fork PR). |
 | `AFFECTED-PAUSED` | User explicitly paused handling. |
 
 For all non-takeover cases:
@@ -193,10 +282,11 @@ By the end of the workstream:
 
 ## Verification checklist (before declaring done)
 
-- [ ] `rtk gh api repos/<owner>/<repo>/pulls --paginate -X GET -f state=open` returns 0 results, then re-fetched and cross-checked.
+- [ ] `gh api repos/<owner>/<repo>/pulls --paginate -X GET -f state=open` returns 0 results, then re-fetched and cross-checked.
 - [ ] Every open `base=main` PR appears in the appendix.
 - [ ] Every `REPAIRED / PUSHED` PR's new head SHA matches `git rev-parse` on the rebuilt local branch.
 - [ ] Every `REPAIRED / PUSHED` PR's left-right log against current `upstream/main` shows zero title overlaps.
+- [ ] Every ambiguous duplicated title is resolved with recorded evidence (`TITLE-ONLY` or `CONTENT-VERIFIED`).
 - [ ] Every `BLOCKED` / `AUTHOR-FOLLOW-UP` / `AFFECTED-PAUSED` PR has a clear reason in the notes column.
 - [ ] No PR was closed.
 - [ ] No tests were run.
