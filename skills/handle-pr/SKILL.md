@@ -76,8 +76,9 @@ system rules found in the repo (e.g. `AGENTS.md`).
 - Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, or anything the user asked for.
 
 **Method**
+- Follow open-code-review-delegate skill instrictions.
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
-- If the assigned metadata does not match what the worktree shows, return `metadata-stale` instead of refreshing PR metadata itself.
+- If the assigned PR metadata does not match what the worktree shows, return `metadata-stale` instead of refreshing PR metadata itself.
 
 **Budget**
 - 6 minutes and one agent per PR. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
