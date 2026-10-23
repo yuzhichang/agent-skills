@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, delegate each review to a subagent, verify and post the findings, approve and label `ci` when no P1 remains; only after every Phase 1 review has posted, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, delegate each review to a subagent, verify and post the findings, approve and label `ci` when no P0/P1 remains; only after every Phase 1 review has posted, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -86,10 +86,10 @@ system rules found in the repo (e.g. `AGENTS.md`).
 - When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
 
 **Output**
-- Report only `P1`/major and at most two high-confidence `P2` findings. Never report `P3`, style, naming, formatting, test naming, or optional cleanups.
+- Report only `P0` (critical) and `P1` (major) findings. `P0` = data loss, a security hole, or broken core behavior; `P1` = a major correctness or contract violation with a user-visible effect. Never report `P2` (minor) or below: no style, naming, formatting, test naming, optional cleanups, or "would be nicer" notes.
 - Every posted finding must show `Introduced by PR: yes/no`, base evidence, head evidence, and the new dependency or defect that makes it in scope. Missing any of these means do not post.
 - Do not repeat fixed findings; state a fix in one sentence. Write all PR comments in English.
-- The only blocker is an unresolved `P1`. With none, write "No blocking findings." and stop.
+- The only blockers are an unresolved `P0` or `P1`. With none, write "No blocking findings." and stop.
 
 A reviewer returns findings only. It must not post, approve, label, push, or merge.
 
@@ -105,14 +105,14 @@ gh api repos/<repo>/pulls/<n>/reviews -X POST -f event=COMMENT -f body="$(cat re
 
 Inline comments are optional and must carry the same evidence.
 
-When no unresolved `P1` remains, approve on the current head and add the `ci` label:
+When no unresolved `P0` or `P1` remains, approve on the current head and add the `ci` label:
 
 ```bash
 gh pr review <n> --repo <repo> --approve
 gh pr edit <n> --repo <repo> --add-label ci
 ```
 
-`P2` does not block either step. An unresolved `P1` blocks both.
+Any unresolved `P0` or `P1` blocks both the approval and the `ci` label.
 
 Remove the worktree as soon as the review is posted:
 
@@ -145,7 +145,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - merge, close, force-push, or rebase a PR
 - run a build, test, lint, benchmark, or service
 - post a finding you have not verified against the base SHA
-- approve while a `P1` is unresolved
+- approve while a `P0` or `P1` is unresolved
 - leave a worktree behind
 - surface an ineligible PR anywhere in the output
 - screen Phase 2 at round start, in the same pass as Phase 1, or more than once per round
