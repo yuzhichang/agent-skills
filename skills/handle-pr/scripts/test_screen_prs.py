@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Decision-matrix tests for screen_prs.py. No network, no gh calls.
+
+    python3 scripts/test_screen_prs.py
+"""
+
+import importlib.util
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("screen", os.path.join(HERE, "screen_prs.py"))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+ME = "me"
+
+
+def pr(**kw):
+    data = {
+        "number": 1,
+        "title": "t",
+        "html_url": "https://github.com/o/r/pull/1",
+        "state": "open",
+        "draft": False,
+        "merged_at": None,
+        "mergeable": True,
+        "mergeable_state": "clean",
+        "labels": [{"name": "ci"}],
+        "requested_reviewers": [],
+        "user": {"login": "author"},
+        "head": {"sha": "h1"},
+        "base": {"ref": "main"},
+    }
+    data.update(kw)
+    return data
+
+
+def review(login, state, sha="h1", at="2026-01-01T00:00:00Z", body="", bot=False):
+    return {
+        "user": {"login": login, "type": "Bot" if bot else "User"},
+        "state": state,
+        "commit_id": sha,
+        "submitted_at": at,
+        "body": body,
+        "html_url": "rv",
+    }
+
+
+def comment(login, at, body="hi"):
+    return {"user": {"login": login}, "created_at": at, "body": body, "html_url": "c", "path": "f.go"}
+
+
+def run(status="completed", conclusion="success", name="ci", started="2026-01-01T00:00:00Z"):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": started,
+        "app": {"slug": "github-actions"},
+        "details_url": "d",
+        "id": 1,
+    }
+
+
+class Stub:
+    def __init__(self, pr_data, reviews, runs=None, statuses=None,
+                 issue_comments=None, inline_comments=None):
+        self.pr_data = pr_data
+        self.reviews = reviews
+        self.runs = [run()] if runs is None else runs
+        self.statuses = statuses or []
+        self.issue_comments = issue_comments or []
+        self.inline_comments = inline_comments or []
+
+    def api(self, path, paginate=False):
+        if "/reviews" in path:
+            return self.reviews
+        if "/issues/" in path and path.endswith("/comments"):
+            return self.issue_comments
+        if path.endswith("/comments"):
+            return self.inline_comments
+        if "check-runs" in path:
+            return self.runs
+        if path.endswith("/status"):
+            return {"statuses": self.statuses}
+        return self.pr_data
+
+
+results = []
+
+
+def check(name, pr_data, reviews, expect_p1, expect_p2, expect_reason=None, **kw):
+    ignore = re.compile(m.DEFAULT_IGNORE_CHECK)
+    m.api = Stub(pr_data, reviews, **kw).api
+    # Each phase is screened by its own call; a single run cannot produce both.
+    p1, r1 = m.screen_pr("o/r", 1, ME, ignore, "1")
+    p2, _ = m.screen_pr("o/r", 1, ME, ignore, "2")
+    ok = bool(p1) == expect_p1 and bool(p2) == expect_p2
+    if ok and expect_reason is not None:
+        ok = bool(p1) and p1["reason"] == expect_reason
+    detail = "" if ok else f"  (got p1={bool(p1)} reason={(p1 or {}).get('reason')} p2={bool(p2)})"
+    print(("PASS " if ok else "FAIL ") + name + detail)
+    results.append(ok)
+
+
+# --- Phase 1 triggers: never-reviewed, or a comment after my last review ------
+check("p1 never-reviewed (requested)",
+      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed")
+check("p1 comment after my review (no @mention needed)",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], True, False,
+      "comments-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "any note")])
+check("p1 inline comment after my review",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED")], True, True,
+      "comments-since-my-review",
+      inline_comments=[comment("other", "2026-02-01T00:00:00Z")])
+check("p1 other human review after mine",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED"), review("other", "CHANGES_REQUESTED", at="2026-02-01T00:00:00Z")],
+      True, False, "comments-since-my-review")
+check("p1 comment before my review -> skip",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED", at="2026-03-01T00:00:00Z")], False, False,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("p1 my own later comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False, False,
+      issue_comments=[comment(ME, "2026-02-01T00:00:00Z")])
+check("p1 head moved but no comment -> skip (delta is not a trigger)",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")], False, False)
+
+# --- Phase 2 -----------------------------------------------------------------
+check("p2 happy path", pr(), [review(ME, "APPROVED")], False, True)
+check("p2 without ci label", pr(labels=[]), [review(ME, "APPROVED")], False, False)
+check("p2 not approved by me", pr(), [review(ME, "COMMENTED")], False, False)
+check("p2 approval on older sha", pr(), [review(ME, "APPROVED", sha="old")], False, False)
+check("p2 pending check blocks",
+      pr(), [review(ME, "APPROVED")], False, False,
+      runs=[run(status="in_progress", conclusion=None)])
+check("p2 superseded failure is not a gate",
+      pr(), [review(ME, "APPROVED")], False, True,
+      runs=[run(conclusion="failure"), run(conclusion="success", started="2026-01-02T00:00:00Z")])
+check("p2 latest failure blocks",
+      pr(), [review(ME, "APPROVED")], False, False,
+      runs=[run(conclusion="success"), run(conclusion="failure", started="2026-01-02T00:00:00Z")])
+check("p2 blocked by another human",
+      pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], False, False)
+check("p2 ignores bot changes-requested",
+      pr(), [review(ME, "APPROVED"), review("bot", "CHANGES_REQUESTED", bot=True)], False, True)
+check("p2 P1 in my review text blocks",
+      pr(), [review(ME, "APPROVED", body="### P1 - bug")], False, False)
+check("p2 clean text passes",
+      pr(), [review(ME, "APPROVED", body="No blocking findings.")], False, True)
+
+# --- Skips / CI gates --------------------------------------------------------
+check("skip draft", pr(draft=True), [review(ME, "APPROVED")], False, False)
+check("skip conflict", pr(mergeable=False, mergeable_state="dirty"), [], False, False)
+check("skip merged", pr(state="closed", merged_at="2026-01-01T00:00:00Z"), [], False, False)
+check("p1 failing check blocks review", pr(), [], False, False,
+      runs=[run(conclusion="failure")])
+check("ignore coderabbit status context",
+      pr(), [review(ME, "APPROVED")], False, True,
+      statuses=[{"context": "CodeRabbit", "state": "failure", "updated_at": "2026-01-02T00:00:00Z"}])
+check("legacy status failure blocks",
+      pr(), [review(ME, "APPROVED")], False, False,
+      statuses=[{"context": "buildkite", "state": "failure", "updated_at": "2026-01-02T00:00:00Z"}])
+
+print(f"\n{sum(results)}/{len(results)} passed")
+sys.exit(0 if all(results) else 1)
