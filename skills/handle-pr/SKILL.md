@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, delegate each review to a subagent, verify and post the findings, approve and label `ci` when no P0/P1 remains; only after every Phase 1 review has posted, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, delegate each review to a subagent, verify the findings, post them as `REQUEST_CHANGES` when a P0/P1 survives or as a plain `COMMENT` when it does not, and approve plus label `ci` only when nothing blocks; only after every Phase 1 review has posted, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -97,22 +97,30 @@ A reviewer returns findings only. It must not post, approve, label, push, or mer
 
 Verify every finding's provenance against the base SHA yourself. A finding without base-vs-head evidence is dropped, and a subagent's confidence is not evidence.
 
-Post the review body as a comment review, so findings are never buried inside an approval state:
+The review event is not a judgement call — it follows from the findings:
 
 ```bash
-gh api repos/<repo>/pulls/<n>/reviews -X POST -f event=COMMENT -f body="$(cat review.md)"
+# any P0/P1 survived verification: the review body is also the block
+gh api repos/<repo>/pulls/<n>/reviews -X POST \
+  -f event=REQUEST_CHANGES -f body="$(cat review.md)"
+
+# nothing blocking: plain comment
+gh api repos/<repo>/pulls/<n>/reviews -X POST \
+  -f event=COMMENT -f body="$(cat review.md)"
 ```
+
+Never post a `P0` or `P1` with `COMMENT`: a comment leaves the PR neither blocked nor approved, so the merge button stays green and the next Phase 2 screen sees no state change. `COMMENT` is only for a review with nothing blocking.
 
 Inline comments are optional and must carry the same evidence.
 
-When no unresolved `P0` or `P1` remains, approve on the current head and add the `ci` label:
+A clean review is not an approval by itself. Approve separately on the current head and add the `ci` label:
 
 ```bash
 gh pr review <n> --repo <repo> --approve
 gh pr edit <n> --repo <repo> --add-label ci
 ```
 
-Any unresolved `P0` or `P1` blocks both the approval and the `ci` label.
+The approval alone is what makes the PR merge-ready; nothing re-reads the review text, so "no blocking findings" has to come from the approve marker too. An unresolved `P0` or `P1` blocks both steps.
 
 Remove the worktree as soon as the review is posted:
 
@@ -129,7 +137,7 @@ After every §2–§3 review is posted, screen Phase 2 by the single command bel
 python3 scripts/screen_prs.py --phase 2 --format json
 ```
 
-Only PRs that run returns qualify. A PR that was closed or merged mid-round is not a reminder, even if an earlier round listed it.
+Only PRs that run returns qualify. A PR you left in `REQUEST_CHANGES` is not a reminder until you review the fixed head and approve it. A PR that was closed or merged mid-round is not a reminder, even if an earlier round listed it.
 
 ## Final response
 
@@ -145,6 +153,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - merge, close, force-push, or rebase a PR
 - run a build, test, lint, benchmark, or service
 - post a finding you have not verified against the base SHA
+- post a `P0` or `P1` as a plain comment instead of `REQUEST_CHANGES`
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind
 - surface an ineligible PR anywhere in the output

@@ -11,11 +11,10 @@ Selection algorithm (computed, not judged):
         returned verbatim; whether they are an objection or a question is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
-      - label `ci`, my latest review is APPROVED on the current head, no other
-        human has CHANGES_REQUESTED on the current head (an older-commit
-        objection is stale once the head moved and later approvals landed), my
-        own text carries no blocker, and every check is completed with none
-        failed or pending.
+      - label `ci`, my latest review is APPROVED on the current head, and every
+        check is completed with none failed or pending. Readiness is taken from
+        the approval marker alone; review bodies and other people's review states
+        are never parsed for "blocking findings" text.
 
 The two phases are screened separately and never in one pass: a Phase 1 review
 submits a review and may add the `ci` label — exactly the state Phase 2 keys on
@@ -62,12 +61,6 @@ FAILED_STATUS_STATES = {"failure", "error"}
 # A check name is only a gate when its latest run for the head failed. Older
 # runs of the same (app, name) are reported as superseded, never as failures.
 DEFAULT_IGNORE_CHECK = r"(?i)coderabbit"
-
-# Blockers in my own review text stop Phase 2; "No blocking findings." is clean.
-BLOCKER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:P0|P1|critical|blocker)(?![A-Za-z0-9])"
-    r"|severity[^A-Za-z0-9]{0,4}(?:high|major)"
-)
 
 MAX_COMMENTS = 40
 MAX_BODY_CHARS = 2000
@@ -257,20 +250,6 @@ def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
     }
 
 
-def latest_human_reviews(reviews: list[dict]) -> dict[str, dict]:
-    """Per non-bot user, their most recent review state and the commit it targeted."""
-    latest: dict[str, dict] = {}
-    for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
-        user = review.get("user") or {}
-        login = user.get("login")
-        if login and user.get("type") != "Bot":
-            latest[login] = {
-                "state": (review.get("state") or "").upper(),
-                "commit_id": review.get("commit_id") or "",
-            }
-    return latest
-
-
 def comments_since(
     repo: str, number: int, me: str, my_last_at: str, reviews: list[dict]
 ) -> list[dict]:
@@ -434,6 +413,13 @@ def phase1_entry(
 def phase2_entry(
     repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict
 ) -> tuple[dict | None, str]:
+    """Merge-readiness is read from the approval marker alone.
+
+    Review bodies are never parsed for "blocking findings" text — mine or anyone
+    else's. Whether a block is resolved is expressed by the review event (a
+    REQUEST_CHANGES review followed by a later APPROVE), so only my latest review
+    state on the current head matters.
+    """
     if "ci" not in entry["labels"]:
         return None, "missing ci label"
     if not mine:
@@ -449,25 +435,6 @@ def phase2_entry(
         return None, reason
     if checks["total"] == 0:
         return None, "no checks reported"
-
-    comments = api(f"repos/{repo}/pulls/{pr.get('number')}/comments", paginate=True)
-    texts = [r.get("body") or "" for r in mine]
-    texts += [c.get("body") or "" for c in comments if (c.get("user") or {}).get("login") == me]
-    if any(BLOCKER_RE.search(text) for text in texts):
-        return None, "my own review text still carries a blocker"
-
-    # A changes-requested review only blocks while it targets the commit being
-    # merged. Reviews against an older commit are stale once the head moves and
-    # later approvals land — GitHub shows APPROVED/CLEAN in that case.
-    blockers = [
-        login
-        for login, review in latest_human_reviews(reviews).items()
-        if review["state"] == "CHANGES_REQUESTED"
-        and review["commit_id"] == entry["head_sha"]
-        and login != me
-    ]
-    if blockers:
-        return None, "changes requested on head by " + ", ".join(blockers)
 
     return {**entry, "approved_at": last.get("submitted_at"), "checks": checks}, ""
 

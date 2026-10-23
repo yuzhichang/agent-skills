@@ -144,16 +144,19 @@ check("p2 superseded failure is not a gate",
 check("p2 latest failure blocks",
       pr(), [review(ME, "APPROVED")], False, False,
       runs=[run(conclusion="success"), run(conclusion="failure", started="2026-01-02T00:00:00Z")])
-check("p2 blocked by another human",
-      pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], False, False)
-check("p2 stale changes-requested on older sha does not block",
+check("p2 ignores another human's changes-requested",
+      pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], False, True)
+check("p2 ignores changes-requested on an older sha",
       pr(), [review(ME, "APPROVED"),
              review("other", "CHANGES_REQUESTED", sha="old", at="2026-01-01T00:00:00Z")],
       False, True)
 check("p2 ignores bot changes-requested",
       pr(), [review(ME, "APPROVED"), review("bot", "CHANGES_REQUESTED", bot=True)], False, True)
-check("p2 P1 in my review text blocks",
-      pr(), [review(ME, "APPROVED", body="### P1 - bug")], False, False)
+check("p2 does not parse my review text for blockers",
+      pr(), [review(ME, "APPROVED", body="### P1 - bug\nblocking findings")], False, True)
+check("p2 does not parse my inline comments for blockers",
+      pr(), [review(ME, "APPROVED")], False, True,
+      inline_comments=[comment(ME, "2026-01-02T00:00:00Z", "P0: data loss")])
 check("p2 clean text passes",
       pr(), [review(ME, "APPROVED", body="No blocking findings.")], False, True)
 
