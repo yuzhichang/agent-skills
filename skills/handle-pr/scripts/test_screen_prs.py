@@ -134,6 +134,15 @@ check("p1 head moved but no comment -> skip (delta is not a trigger)",
 check("p2 happy path", pr(), [review(ME, "APPROVED")], False, True)
 check("p2 without ci label", pr(labels=[]), [review(ME, "APPROVED")], False, False)
 check("p2 not approved by me", pr(), [review(ME, "COMMENTED")], False, False)
+check("p2 comment after approval does not revoke readiness", pr(), [
+      review(ME, "APPROVED"),
+      review(ME, "COMMENTED", at="2026-01-02T00:00:00Z"),
+      ], False, True)
+check("p2 later changes-requested blocks after comment", pr(), [
+      review(ME, "APPROVED"),
+      review(ME, "COMMENTED", at="2026-01-02T00:00:00Z"),
+      review(ME, "CHANGES_REQUESTED", at="2026-01-03T00:00:00Z"),
+      ], False, False)
 check("p2 approval on older sha", pr(), [review(ME, "APPROVED", sha="old")], False, False)
 check("p2 pending check blocks",
       pr(), [review(ME, "APPROVED")], False, False,

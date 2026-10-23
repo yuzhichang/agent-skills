@@ -11,7 +11,7 @@ Selection algorithm (computed, not judged):
         returned verbatim; whether they are an objection or a question is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
-      - label `ci`, my latest review is APPROVED on the current head, and every
+      - label `ci`, my latest state-changing review is APPROVED on the current head, and every
         check is completed with none failed or pending. Readiness is taken from
         the approval marker alone; review bodies and other people's review states
         are never parsed for "blocking findings" text.
@@ -416,19 +416,27 @@ def phase2_entry(
     """Merge-readiness is read from the approval marker alone.
 
     Review bodies are never parsed for "blocking findings" text — mine or anyone
-    else's. Whether a block is resolved is expressed by the review event (a
-    REQUEST_CHANGES review followed by a later APPROVE), so only my latest review
-    state on the current head matters.
+    else's. COMMENTED reviews do not change approval state, so they are ignored
+    when selecting the latest state-changing review. A later APPROVED or
+    CHANGES_REQUESTED review on the current head determines readiness.
     """
     if "ci" not in entry["labels"]:
         return None, "missing ci label"
     if not mine:
         return None, "no review from me"
-    last = mine[-1]
+    head_reviews = [
+        review for review in mine
+        if review.get("commit_id") == entry["head_sha"]
+        and review.get("state") in {"APPROVED", "CHANGES_REQUESTED"}
+    ]
+    if not head_reviews:
+        return None, "no state-changing review on current head"
+    last = max(
+        head_reviews,
+        key=lambda review: (review.get("submitted_at") or "", review.get("id") or 0),
+    )
     if last.get("state") != "APPROVED":
-        return None, f"my latest review is {last.get('state')}, not APPROVED"
-    if last.get("commit_id") != entry["head_sha"]:
-        return None, f"approval on {last.get('commit_id')} != head"
+        return None, f"my latest state-changing review is {last.get('state')}, not APPROVED"
 
     reason = gate_reason(checks)
     if reason:
