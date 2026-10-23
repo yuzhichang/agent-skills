@@ -65,21 +65,15 @@ system rules found in the repo (e.g. `AGENTS.md`).
 
 **Scope**
 - Review `merge-base..head`, never `baseRefOid..head`; re-review only `last-reviewed-SHA..head`.
-- Follow the call chain far enough to verify behavior; read changed tests and any test needed to judge them.
-- **Base-first gate.** Before drafting a finding, read the owning code at the base SHA (`git show <base>:<path>`) and the exact `base..head` diff. Classify it as introduced, worsened, newly relied on, or pre-existing/unchanged.
-- Drop pre-existing/unchanged behavior unless the PR adds a new reachable caller or contract that triggers it. A new endpoint, caller, or document that merely exposes or mentions old behavior is not in scope; report only the new artifact's concrete defect, if any.
-- Do not promote unchanged interactions to `P1`. If the base already executes the same path, the finding is out of scope even when the PR adds an API around it.
-- Account for every reviewable file; a skip needs a concrete reason.
 
-**Minimal change**
-- Every line traces to a stated requirement, bug, or explicit consistency fix. No drive-by refactors, single-use abstractions, shims, fallbacks, or dual paths. Fix the owning abstraction.
+**Minimal change** — the best code is the code never written.
 
-**Architecture**
-- The target branch is authoritative. Respect layer boundaries and local conventions. Leave exactly one implementation path; never add a second one.
-
-**Value**
-- Name the user- or operator-visible outcome, or do not merge. Prefer a smaller blast radius; flag scope creep and dead code.
-- Correctness, security, and data integrity are high value; behavior-free refactors are low value.
+- Scope = the task plus everything it must reach: callers, tests, fixtures, config, exports, and what it could break for users. Extra features are not scope.
+- Smallest complete change: use the codebase's own helpers, patterns and conventions before adding abstractions, wrappers, options or boilerplate. Prefer stdlib or an installed dependency over a new one. Deletion beats addition. One clear line beats a clever one.
+- Lazy about the solution, never about the change: the diff finishes every part the task needs, including the callers, tests and fixtures it breaks. A diff that skips them is unfinished, not minimal.
+- Bug fix: grep every caller of the function the diff touches; the root cause must be fixed once, in the shared code. Moved or merged code keeps its error handling and validation.
+- Equal-size options: take the one correct on edge cases. New non-trivial logic leaves one small test or assert self-check. A known shortcut is commented `shortcut: <limit>, <when to upgrade>`.
+- Never cut: validation at trust boundaries, error handling that prevents data loss, security, accessibility, or anything the user asked for.
 
 **Method**
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
