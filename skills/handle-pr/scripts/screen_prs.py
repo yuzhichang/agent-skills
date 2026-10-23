@@ -12,8 +12,10 @@ Selection algorithm (computed, not judged):
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
       - label `ci`, my latest review is APPROVED on the current head, no other
-        human has open CHANGES_REQUESTED, my own text carries no blocker, and
-        every check is completed with none failed or pending.
+        human has CHANGES_REQUESTED on the current head (an older-commit
+        objection is stale once the head moved and later approvals landed), my
+        own text carries no blocker, and every check is completed with none
+        failed or pending.
 
 The two phases are screened separately and never in one pass: a Phase 1 review
 submits a review and may add the `ci` label — exactly the state Phase 2 keys on
@@ -255,14 +257,17 @@ def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
     }
 
 
-def latest_human_state(reviews: list[dict]) -> dict[str, str]:
-    """Per non-bot user, their most recent review state on the PR."""
-    latest: dict[str, str] = {}
+def latest_human_reviews(reviews: list[dict]) -> dict[str, dict]:
+    """Per non-bot user, their most recent review state and the commit it targeted."""
+    latest: dict[str, dict] = {}
     for review in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
         user = review.get("user") or {}
         login = user.get("login")
         if login and user.get("type") != "Bot":
-            latest[login] = (review.get("state") or "").upper()
+            latest[login] = {
+                "state": (review.get("state") or "").upper(),
+                "commit_id": review.get("commit_id") or "",
+            }
     return latest
 
 
@@ -451,13 +456,18 @@ def phase2_entry(
     if any(BLOCKER_RE.search(text) for text in texts):
         return None, "my own review text still carries a blocker"
 
+    # A changes-requested review only blocks while it targets the commit being
+    # merged. Reviews against an older commit are stale once the head moves and
+    # later approvals land — GitHub shows APPROVED/CLEAN in that case.
     blockers = [
         login
-        for login, review_state in latest_human_state(reviews).items()
-        if review_state == "CHANGES_REQUESTED" and login != me
+        for login, review in latest_human_reviews(reviews).items()
+        if review["state"] == "CHANGES_REQUESTED"
+        and review["commit_id"] == entry["head_sha"]
+        and login != me
     ]
     if blockers:
-        return None, "changes requested by " + ", ".join(blockers)
+        return None, "changes requested on head by " + ", ".join(blockers)
 
     return {**entry, "approved_at": last.get("submitted_at"), "checks": checks}, ""
 

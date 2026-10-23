@@ -146,6 +146,10 @@ check("p2 latest failure blocks",
       runs=[run(conclusion="success"), run(conclusion="failure", started="2026-01-02T00:00:00Z")])
 check("p2 blocked by another human",
       pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], False, False)
+check("p2 stale changes-requested on older sha does not block",
+      pr(), [review(ME, "APPROVED"),
+             review("other", "CHANGES_REQUESTED", sha="old", at="2026-01-01T00:00:00Z")],
+      False, True)
 check("p2 ignores bot changes-requested",
       pr(), [review(ME, "APPROVED"), review("bot", "CHANGES_REQUESTED", bot=True)], False, True)
 check("p2 P1 in my review text blocks",
