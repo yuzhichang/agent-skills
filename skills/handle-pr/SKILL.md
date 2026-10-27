@@ -45,9 +45,24 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 ## 2. Review each Phase 1 PR — delegation is mandatory
 
-One reviewer subagent per PR, at most three running at once. Never review in the orchestrator, and never review serially while a slot is free.
+One reviewer subagent per PR, at most **five** running at once. Never review in the orchestrator, and never review serially while a slot is free.
 
-Create a throwaway worktree before reading anything:
+Dispatch every reviewer with `run_in_background: true` and keep its `taskId`. A blocking call hangs the current turn: one `/model` switch or one interrupt kills the reviewer silently — it returns nothing, leaves no handle, and `TaskList` does not list it, so the round has to start over from zero. Track progress by polling `TaskOutput({block:false})` after `sleep 20`; never wait on a single blocking call for a verdict.
+
+Log one line when a PR is dispatched (`<n> <head> dispatched`) and one when it finishes (`<n> done|timeout`), so a reviewer that dies without speaking is visible immediately instead of half an hour later.
+
+### Dispatch preflight
+
+Before creating anything, re-read the PR and the worktree:
+
+- `gh api repos/<repo>/pulls/<n>/reviews` — if my latest review already sits on this head SHA, another round or session finished it; skip this PR instead of reviewing it twice.
+- `~/pr-review/pr-<n>` may survive from an earlier or concurrent run. Reuse it only when `git -C … rev-parse HEAD` equals the head SHA and `git status --porcelain` is empty; otherwise `worktree remove --force` first, because `worktree add` fails on an existing path.
+
+### Watchdog
+
+A reviewer that exceeds **10 minutes** is stopped with `TaskStop`, not waited on. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only"; if the replacement also stalls, drop the delegation, run the review yourself in §3, and state in the posted review that it was done under a reduced scope. A round never blocks on one reviewer.
+
+Create a throwaway worktree after the preflight, before reading anything:
 
 ```bash
 git -C <repo> fetch upstream pull/<n>/head:refs/remotes/upstream/pr/<n>
@@ -79,9 +94,11 @@ system rules found in the repo (e.g. `AGENTS.md`).
 - Follow open-code-review-delegate skill instrictions.
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
 - If the assigned PR metadata does not match what the worktree shows, return `metadata-stale` instead of refreshing PR metadata itself.
+- Do not use MCP tools: an MCP server cold-starts for tens of seconds (e.g. `npm exec @upstash/context7-mcp`). Read repository files only.
 
 **Budget**
 - 6 minutes and one agent per PR. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
+- Hard stop at 8 minutes of tool use: if the review is not done, return the findings you have plus `incomplete: <what is left>`. A partial verdict beats silence.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
 - When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
 
@@ -96,6 +113,8 @@ A reviewer returns findings only. It must not post, approve, label, push, or mer
 ## 3. Verify, then post
 
 Verify every finding's provenance against the base SHA yourself. A finding without base-vs-head evidence is dropped, and a subagent's confidence is not evidence.
+
+Post once per head: re-read `gh api repos/<repo>/pulls/<n>/reviews` immediately before posting. If my review already exists on this head, a concurrent round posted it and nothing more is sent.
 
 The review event is not a judgement call — it follows from the findings:
 
