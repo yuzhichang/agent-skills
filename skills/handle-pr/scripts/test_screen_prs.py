@@ -127,8 +127,15 @@ check("p1 comment before my review -> skip",
 check("p1 my own later comment does not re-trigger",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False, False,
       issue_comments=[comment(ME, "2026-02-01T00:00:00Z")])
-check("p1 head moved but no comment -> skip (delta is not a trigger)",
-      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")], False, False)
+check("p1 head moved, nobody spoke -> re-review the delta",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
+      True, False, "head-moved-since-my-review")
+check("p1 head moved + comment -> comment reason wins (comments lead the delta)",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
+      True, False, "comments-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("p1 head unchanged, nobody spoke -> skip",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")], False, False)
 
 # --- Phase 2 -----------------------------------------------------------------
 check("p2 happy path", pr(), [review(ME, "APPROVED")], False, True)
@@ -143,7 +150,8 @@ check("p2 later changes-requested blocks after comment", pr(), [
       review(ME, "COMMENTED", at="2026-01-02T00:00:00Z"),
       review(ME, "CHANGES_REQUESTED", at="2026-01-03T00:00:00Z"),
       ], False, False)
-check("p2 approval on older sha", pr(), [review(ME, "APPROVED", sha="old")], False, False)
+check("p2 approval on older sha", pr(), [review(ME, "APPROVED", sha="old")], True, False,
+      "head-moved-since-my-review")
 check("p2 pending check blocks",
       pr(), [review(ME, "APPROVED")], False, False,
       runs=[run(status="in_progress", conclusion=None)])

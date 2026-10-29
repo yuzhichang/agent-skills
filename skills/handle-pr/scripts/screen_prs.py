@@ -407,6 +407,19 @@ def phase1_entry(
             "unreviewed_comments": others,
             "checks": checks,
         }, ""
+
+    # The head moved past the commit I reviewed: the author pushed something
+    # new, so the delta needs a fresh review even if nobody spoke.
+    if (last.get("commit_id") or "") != entry["head_sha"]:
+        return {
+            **entry,
+            "reason": "head-moved-since-my-review",
+            "last_reviewed_sha": last.get("commit_id"),
+            "last_reviewed_at": my_last_at,
+            "last_review_state": last.get("state"),
+            "unreviewed_comments": [],
+            "checks": checks,
+        }, ""
     return None, "reviewed, nothing said since"
 
 
@@ -463,11 +476,11 @@ def render_text(result: dict) -> str:
             f" / {len(checks['pending'])} pending"
         )
         if phase == "1":
-            extra = (
-                f"  new comments {len(item['unreviewed_comments'])}"
-                if item["reason"] == "comments-since-my-review"
-                else "  (never reviewed)"
-            )
+            extra = {
+                "comments-since-my-review": f"  new comments {len(item['unreviewed_comments'])}",
+                "head-moved-since-my-review": f"  head moved since {str(item['last_reviewed_sha'])[:9]}",
+                "never-reviewed": "  (never reviewed)",
+            }[item["reason"]]
             lines.append(f"  #{item['number']}  {item['title']}  [{item['reason']}]{extra}")
         else:
             lines.append(f"  #{item['number']}  {item['title']}  [approved {item['approved_at']}]")

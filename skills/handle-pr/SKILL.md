@@ -35,7 +35,8 @@ What this `--phase 1` run does:
 - Builds a candidate set from `gh pr list --search` over two server-side filters — `review-requested:<user>` UNION `reviewed-by:<user>` — deduplicated by number. That set is an index only: a confirmed draft or conflict in the list row is dropped cheaply, and every other candidate is re-read from REST (`state`, `merged_at`, `draft`, `mergeable`, head SHA, reviews, checks, comments) before it can be emitted, so a stale list hit never leaks out.
 - Returns each open, non-draft, conflict-free PR with no failing or pending check where either
   - I have never left a review on it (so I am only a requested reviewer), or
-  - someone else commented or reviewed after my last review. Those comments are returned **raw** in `unreviewed_comments`; whether any is an objection or a question is the LLM's call, made during review — the script never classifies them. A head that simply moved, with nobody speaking, is **not** a trigger.
+  - someone else commented or reviewed after my last review. Those comments are returned **raw** in `unreviewed_comments`; whether any is an objection or a question is the LLM's call, made during review — the script never classifies them.
+  - the head moved past the commit I last reviewed, even when nobody spoke. Reason `head-moved-since-my-review`, with `last_reviewed_sha` set, so the review covers only that delta. A comment since my review outranks it: that case is emitted as `comments-since-my-review` and carries both the comments and the delta.
 - Treats the latest run per `(app, name)` on the head as the gate: a failure a newer run of the same workflow superseded is not counted, a re-run that failed again is. Checks matching `--ignore-check` (default `(?i)coderabbit`) are not CI gates.
 - Re-polles `mergeable` when it is unknown; a PR whose conflict status never resolves is skipped, because "conflict-free" cannot be confirmed.
 
