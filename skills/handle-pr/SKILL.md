@@ -48,7 +48,7 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 One reviewer subagent per PR, at most **five** running at once. Never review in the orchestrator, and never review serially while a slot is free.
 
-Dispatch every reviewer with `run_in_background: true` and keep its `taskId`. A blocking call hangs the current turn: one `/model` switch or one interrupt kills the reviewer silently — it returns nothing, leaves no handle, and `TaskList` does not list it, so the round has to start over from zero. Track progress by polling `TaskOutput({block:false})` after `sleep 20`; never wait on a single blocking call for a verdict.
+Dispatch every reviewer as a background sub-agent and keep the handle it returns. A blocking dispatch hangs the current turn: one `/model` switch or one interrupt kills the reviewer silently — it returns nothing, leaves no handle, and no task list shows it, so the round has to start over from zero. Poll that handle every 20 seconds; never wait on a single blocking call for a verdict.
 
 Log one line when a PR is dispatched (`<n> <head> dispatched`) and one when it finishes (`<n> done|timeout`), so a reviewer that dies without speaking is visible immediately instead of half an hour later.
 
@@ -58,10 +58,11 @@ Before creating anything, re-read the PR and the worktree:
 
 - `gh api repos/<repo>/pulls/<n>/reviews` — if my latest review already sits on this head SHA, another round or session finished it; skip this PR instead of reviewing it twice.
 - `~/pr-review/pr-<n>` may survive from an earlier or concurrent run. Reuse it only when `git -C … rev-parse HEAD` equals the head SHA and `git status --porcelain` is empty; otherwise `worktree remove --force` first, because `worktree add` fails on an existing path.
+- A concurrent session pruning `$HOME/pr-review` can also delete the worktree mid-round. A read failing on a missing path means the worktree is gone, not that the reviewer stalled: run `git worktree list` and recreate it before drawing any conclusion about the round.
 
 ### Watchdog
 
-A reviewer that exceeds **10 minutes** is stopped with `TaskStop`, not waited on. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only"; if the replacement also stalls, drop the delegation, run the review yourself in §3, and state in the posted review that it was done under a reduced scope. A round never blocks on one reviewer.
+A reviewer that exceeds **10 minutes** is stopped, not waited on. Use the narrowest stop the harness offers — one scoped to this conversation's sub-agents, never a general task kill that could reach another conversation's work. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only"; if the replacement also stalls, stop it before taking over, drop the delegation, run the review yourself in §3, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
 
 Create a throwaway worktree after the preflight, before reading anything:
 
@@ -72,6 +73,8 @@ git -C <repo> worktree add --detach "$HOME/pr-review/pr-<n>" refs/remotes/upstre
 ```
 
 Give each subagent: worktree path, PR number, head SHA, last-reviewed SHA from the screening JSON (or `none`), the `unreviewed_comments` list when the reason is `comments-since-my-review`, and the Reviewer contract below pasted verbatim into its prompt.
+
+Scope the diff before dispatch: on a `size:XXL` PR, or one over roughly 20 changed files, also pass the production-hunk list and tell the reviewer to skip test-file internals, because the contract's budget cannot cover a full read of that diff.
 
 ### Reviewer contract
 
@@ -100,6 +103,7 @@ system rules found in the repo (e.g. `AGENTS.md`).
 **Budget**
 - 6 minutes and one agent per PR. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
 - Hard stop at 8 minutes of tool use: if the review is not done, return the findings you have plus `incomplete: <what is left>`. A partial verdict beats silence.
+- Read evidence in batches: one shell invocation per file group (`git diff` over several paths, `sed -n` ranges, one `grep` across the tree). One file per call spends the budget on round trips instead of analysis.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
 - When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
 
