@@ -77,7 +77,12 @@ git -C <repo> worktree add --detach "$HOME/pr-review/pr-<n>" refs/remotes/upstre
 
 Give each subagent: worktree path, repo, PR number, head SHA, base SHA, the last-reviewed SHA from the screening JSON (or `none`), the `unreviewed_comments` list when the reason is `comments-since-my-review`, and the Reviewer contract below pasted verbatim into its prompt.
 
-Scope the diff before dispatch: on a `size:XXL` PR, or one over roughly 20 changed files, also pass the production-hunk list and tell the reviewer to skip test-file internals, because the contract's budget cannot cover a full read of that diff.
+Measure the diff before dispatch with `git -C <worktree> diff --stat <base-sha>..HEAD | tail -1`, using the merge-base SHA you pass to the reviewer, and size the dispatch on those numbers, never on the `size:` label alone:
+
+- **small** (≤ ~1500 changed lines and ≤ 20 files): also inline the full `git diff merge-base..head` into the prompt. The reviewer then spends its turns on analysis instead of discovery.
+- **large** (either threshold exceeded): never inline the diff. Pass the changed-file list with per-file line counts and the production-hunk list, and tell the reviewer to skip test-file internals, because the contract's budget cannot cover a full read of that diff.
+
+An unmeasured diff is never inlined: pasting one that does not fit spends the reviewer's whole context before it reads a single hunk.
 
 ### Reviewer contract
 
@@ -102,11 +107,12 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
 - If the assigned PR metadata does not match what the worktree shows, publish the verdict `metadata-stale` as a comment instead of refreshing PR metadata yourself.
 - Do not use MCP tools: an MCP server cold-starts for tens of seconds (e.g. `npm exec @upstash/context7-mcp`). Read repository files only.
+- Use only the tools your prompt names. Never invoke a tool whose name you are guessing at: a rejected call costs a full turn and returns nothing. If a tool you need is not named, do the work with the ones that are.
 
 **Budget**
 - 6 minutes and one agent per PR, posting included. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
 - Hard stop at 8 minutes of tool use: if the review is not done, publish the findings you have plus `incomplete: <what is left>`, then return. A partial published review beats silence.
-- Read evidence in batches: one shell invocation per file group (`git diff` over several paths, `sed -n` ranges, one `grep` across the tree). One file per call spends the budget on round trips instead of analysis.
+- Spend turns, not calls. Issue the reads you already know you need — the hunks, the helper bodies, the call-site greps, the PR and review API reads — together in a single turn when they are independent. A turn is expensive because every later turn re-reads the whole growing context before it can answer; a call is cheap. Reading a single file alone is correct when it is genuinely the only evidence needed, or when the next read depends on what this one returns — not when it is one of several reads you already know you need.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
 - When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
 
