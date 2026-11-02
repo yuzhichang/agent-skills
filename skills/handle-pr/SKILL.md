@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, delegate each review to a subagent, verify the findings, post them as `REQUEST_CHANGES` when a P0/P1 survives or as a plain `COMMENT` when it does not, and approve plus label `ci` only when nothing blocks; only after every Phase 1 review has posted, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then delegate each review to a subagent that verifies its own findings and publishes them itself (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks), while the orchestrator only watches reviewer liveness; after every Phase 1 reviewer has finished, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -9,12 +9,13 @@ Run from inside the repository you are reviewing. The repo comes from that worki
 
 ## Round order — one screen per phase, in this order
 
-A Phase 1 review submits a review and may add the `ci` label — exactly the state
-Phase 2 keys on. So each phase is screened by its own single call, and Phase 2
-is screened only after all Phase 1 reviews are posted:
+A Phase 1 reviewer publishes the review, the approval and the `ci` label — exactly the
+state Phase 2 keys on. So each phase is screened by its own single call, and Phase 2
+is screened only after every Phase 1 reviewer has published:
 
 - §1 screen **Phase 1** (once, at round start).
-- §2–§3 review and post every Phase 1 PR (delegate, verify, comment, approve, label `ci`).
+- §2–§3 dispatch one reviewer per Phase 1 PR and monitor liveness. The reviewer verifies,
+  posts, approves, labels `ci`, and removes its own worktree.
 - §4 screen **Phase 2** once, after §2–§3 finish, to get merge reminders — then report.
 
 Never screen Phase 1 and Phase 2 in the same pass, and never screen Phase 2 at
@@ -44,13 +45,19 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 `--format text` prints a compact human table; `json` (default) puts the list under `prs`.
 
-## 2. Review each Phase 1 PR — delegation is mandatory
+## 2. Dispatch one reviewer per Phase 1 PR — the reviewer owns the whole tail
 
-One reviewer subagent per PR, at most **five** running at once. Never review in the orchestrator, and never review serially while a slot is free.
+One reviewer subagent per PR, at most **five** running at once. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
 
-Dispatch every reviewer as a background sub-agent and keep the handle it returns. A blocking dispatch hangs the current turn: one `/model` switch or one interrupt kills the reviewer silently — it returns nothing, leaves no handle, and no task list shows it, so the round has to start over from zero. Poll that handle every 20 seconds; never wait on a single blocking call for a verdict.
+Dispatch every reviewer as a background sub-agent and keep the handle it returns. A blocking dispatch hangs the current turn: one `/model` switch or one interrupt kills the reviewer silently — it returns nothing, leaves no handle, and no task list shows it, so the round has to start over from zero.
 
-Log one line when a PR is dispatched (`<n> <head> dispatched`) and one when it finishes (`<n> done|timeout`), so a reviewer that dies without speaking is visible immediately instead of half an hour later.
+Verification, posting, approving, labelling and worktree cleanup all belong to the reviewer, not to you. The orchestrator never collects, merges, ranks, duplicates or relays reviewer findings: the review published on GitHub is the deliverable, and the reviewer's single status line is the only thing that comes back.
+
+### Heartbeat — liveness only, every 30 seconds
+
+While any reviewer is live, poll every handle every **30 seconds** with a non-blocking status check, and log one line per reviewer per beat: `<n> <head> dispatched` at dispatch, `<n> alive` on each beat, and `<n> published|dead|timeout` when it ends. A reported `running` status is alive no matter how long the reviewer has been working. A handle that cannot be found, or that reports a non-running terminal state with no status line, on two consecutive beats is dead, not slow — go to §3.
+
+A heartbeat is the orchestrator's only concurrent duty. Keep it inside the polling loop: never wait on one blocking call for a verdict, and never start collecting findings while other reviewers are still working.
 
 ### Dispatch preflight
 
@@ -60,10 +67,6 @@ Before creating anything, re-read the PR and the worktree:
 - `~/pr-review/pr-<n>` may survive from an earlier or concurrent run. Reuse it only when `git -C … rev-parse HEAD` equals the head SHA and `git status --porcelain` is empty; otherwise `worktree remove --force` first, because `worktree add` fails on an existing path.
 - A concurrent session pruning `$HOME/pr-review` can also delete the worktree mid-round. A read failing on a missing path means the worktree is gone, not that the reviewer stalled: run `git worktree list` and recreate it before drawing any conclusion about the round.
 
-### Watchdog
-
-A reviewer that exceeds **10 minutes** is stopped, not waited on. Use the narrowest stop the harness offers — one scoped to this conversation's sub-agents, never a general task kill that could reach another conversation's work. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only"; if the replacement also stalls, stop it before taking over, drop the delegation, run the review yourself in §3, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
-
 Create a throwaway worktree after the preflight, before reading anything:
 
 ```bash
@@ -72,15 +75,15 @@ git -C <repo> fetch upstream <base>
 git -C <repo> worktree add --detach "$HOME/pr-review/pr-<n>" refs/remotes/upstream/pr/<n>
 ```
 
-Give each subagent: worktree path, PR number, head SHA, last-reviewed SHA from the screening JSON (or `none`), the `unreviewed_comments` list when the reason is `comments-since-my-review`, and the Reviewer contract below pasted verbatim into its prompt.
+Give each subagent: worktree path, repo, PR number, head SHA, base SHA, the last-reviewed SHA from the screening JSON (or `none`), the `unreviewed_comments` list when the reason is `comments-since-my-review`, and the Reviewer contract below pasted verbatim into its prompt.
 
 Scope the diff before dispatch: on a `size:XXL` PR, or one over roughly 20 changed files, also pass the production-hunk list and tell the reviewer to skip test-file internals, because the contract's budget cannot cover a full read of that diff.
 
 ### Reviewer contract
 
-Paste this into each subagent's prompt. It is the complete review rule set — no
-external principles file exists. Supplement, never replace, language-specific
-system rules found in the repo (e.g. `AGENTS.md`).
+Paste this into each subagent's prompt. It is the complete rule set — review, verify,
+publish, clean up — and no external principles file exists. Supplement, never replace,
+language-specific system rules found in the repo (e.g. `AGENTS.md`).
 
 **Scope**
 - Review `merge-base..head`, never `baseRefOid..head`; re-review only `last-reviewed-SHA..head`.
@@ -97,31 +100,27 @@ system rules found in the repo (e.g. `AGENTS.md`).
 **Method**
 - Follow open-code-review-delegate skill instrictions.
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
-- If the assigned PR metadata does not match what the worktree shows, return `metadata-stale` instead of refreshing PR metadata itself.
+- If the assigned PR metadata does not match what the worktree shows, publish the verdict `metadata-stale` as a comment instead of refreshing PR metadata yourself.
 - Do not use MCP tools: an MCP server cold-starts for tens of seconds (e.g. `npm exec @upstash/context7-mcp`). Read repository files only.
 
 **Budget**
-- 6 minutes and one agent per PR. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
-- Hard stop at 8 minutes of tool use: if the review is not done, return the findings you have plus `incomplete: <what is left>`. A partial verdict beats silence.
+- 6 minutes and one agent per PR, posting included. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
+- Hard stop at 8 minutes of tool use: if the review is not done, publish the findings you have plus `incomplete: <what is left>`, then return. A partial published review beats silence.
 - Read evidence in batches: one shell invocation per file group (`git diff` over several paths, `sed -n` ranges, one `grep` across the tree). One file per call spends the budget on round trips instead of analysis.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
 - When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
 
-**Output**
+**Findings**
 - Report only `P0` (critical) and `P1` (major) findings. `P0` = data loss, a security hole, or broken core behavior; `P1` = a major correctness or contract violation with a user-visible effect. Never report `P2` (minor) or below: no style, naming, formatting, test naming, optional cleanups, or "would be nicer" notes.
-- Every posted finding must show `Introduced by PR: yes/no`, base evidence, head evidence, and the new dependency or defect that makes it in scope. Missing any of these means do not post.
+- Verify every finding's provenance against the base SHA before it reaches the review body: show `Introduced by PR: yes/no`, base evidence, head evidence, and the new dependency or defect that makes it in scope. Missing any of these means do not post it. Your own confidence is not evidence.
 - Do not repeat fixed findings; state a fix in one sentence. Write all PR comments in English.
 - The only blockers are an unresolved `P0` or `P1`. With none, write "No blocking findings." and stop.
+- Never post a `P0` or `P1` as `COMMENT`: a comment leaves the PR neither blocked nor approved, so the merge button stays green and the next Phase 2 screen sees no state change.
 
-A reviewer returns findings only. It must not post, approve, label, push, or merge.
+**Publish — you own the review, the approval and the label**
 
-## 3. Verify, then post
-
-Verify every finding's provenance against the base SHA yourself. A finding without base-vs-head evidence is dropped, and a subagent's confidence is not evidence.
-
-Post once per head: re-read `gh api repos/<repo>/pulls/<n>/reviews` immediately before posting. If my review already exists on this head, a concurrent round posted it and nothing more is sent.
-
-The review event is not a judgement call — it follows from the findings:
+- Re-read `gh api repos/<repo>/pulls/<n>/reviews` immediately before posting. If my account already has a review on this head SHA, a concurrent round posted it: post nothing, remove the worktree, and return `already-published`.
+- The review event follows from the findings, never from taste:
 
 ```bash
 # any P0/P1 survived verification: the review body is also the block
@@ -133,29 +132,32 @@ gh api repos/<repo>/pulls/<n>/reviews -X POST \
   -f event=COMMENT -f body="$(cat review.md)"
 ```
 
-Never post a `P0` or `P1` with `COMMENT`: a comment leaves the PR neither blocked nor approved, so the merge button stays green and the next Phase 2 screen sees no state change. `COMMENT` is only for a review with nothing blocking.
-
-Inline comments are optional and must carry the same evidence.
-
-A clean review is not an approval by itself. Approve separately on the current head and add the `ci` label:
+- `COMMENT` is only for a review with nothing blocking.
+- A clean review is not an approval by itself. When nothing blocks, approve on the current head and add the `ci` label — an unresolved `P0` or `P1` blocks both:
 
 ```bash
 gh pr review <n> --repo <repo> --approve
 gh pr edit <n> --repo <repo> --add-label ci
 ```
 
-The approval alone is what makes the PR merge-ready; nothing re-reads the review text, so "no blocking findings" has to come from the approve marker too. An unresolved `P0` or `P1` blocks both steps.
-
-Remove the worktree as soon as the review is posted:
+- Remove your worktree as soon as the review is published:
 
 ```bash
 git -C <repo> worktree remove --force "$HOME/pr-review/pr-<n>"
 git -C <repo> worktree prune
 ```
 
+- Return exactly one status line and no findings text: `<n> published <REQUEST_CHANGES|COMMENT|already-published> approve=<yes|no> label=<yes|no> worktree=<removed|failed> incomplete=<none|what is left>`.
+
+## 3. Watchdog and takeover
+
+A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Use the narrowest stop the harness offers — one scoped to this conversation's sub-agents, never a general task kill that could reach another conversation's work. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal) and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
+
+Takeover is the only path on which the orchestrator posts anything, and only for a PR whose reviewer is confirmed dead and whose handle is stopped.
+
 ## 4. Merge reminders — screen Phase 2 once, here
 
-After every §2–§3 review is posted, screen Phase 2 by the single command below. This is the only Phase 2 screen in the round; do not run it again to "re-confirm", and never run it at round start. The result is already against the current head because every approval this round landed before it ran.
+After every §2–§3 reviewer has published, screen Phase 2 by the single command below. This is the only Phase 2 screen in the round; do not run it again to "re-confirm", and never run it at round start. The result is already against the current head because every approval this round landed before it ran.
 
 ```bash
 python3 scripts/screen_prs.py --phase 2 --format json
@@ -167,7 +169,7 @@ Only PRs that run returns qualify. Phase 2 treats the latest state-changing revi
 
 Exactly two sections, in this order:
 
-1. **Review results** — only the PRs actually reviewed this round: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, verdict, and one line on the posted comment, with findings grouped by severity. If nothing was eligible, the entire response is `No PRs reviewed this round.`
+1. **Review results** — only the PRs actually reviewed this round: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, the published event, and a link to the posted review. Do not restate, summarize, group, or rank the findings: the review on GitHub is the deliverable, and the reviewers own it. If nothing was eligible, the entire response is `No PRs reviewed this round.`
 2. **Merge reminders** — `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and check status. If none qualify, `No merge reminders.`
 
 Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes, no reasons for skipping.
@@ -176,9 +178,9 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 
 - merge, close, force-push, or rebase a PR
 - run a build, test, lint, benchmark, or service
-- post a finding you have not verified against the base SHA
-- post a `P0` or `P1` as a plain comment instead of `REQUEST_CHANGES`
+- review in the orchestrator while a reviewer for that PR is alive, or post on its behalf
+- collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
-- leave a worktree behind
+- leave a worktree behind — the reviewer removes its own, and §3 cleans up after a dead one
 - surface an ineligible PR anywhere in the output
 - screen Phase 2 at round start, in the same pass as Phase 1, or more than once per round
