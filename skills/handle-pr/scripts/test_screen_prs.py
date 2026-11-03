@@ -31,7 +31,7 @@ def pr(**kw):
         "requested_reviewers": [],
         "user": {"login": "author"},
         "head": {"sha": "h1"},
-        "base": {"ref": "main"},
+        "base": {"ref": "main", "sha": "b1"},
     }
     data.update(kw)
     return data
@@ -90,24 +90,49 @@ class Stub:
 
 results = []
 
+# The merge base is a git object, not an API response; stub it so this file stays
+# network-free. The real resolver is exercised by the integration path.
+m.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
 
-def check(name, pr_data, reviews, expect_p1, expect_p2, expect_reason=None, **kw):
+
+def check(name, pr_data, reviews, expect_p1, expect_p2, expect_reason=None,
+          expect_changeset=None, expect_comments=None, merge_base="mb1", **kw):
     ignore = re.compile(m.DEFAULT_IGNORE_CHECK)
     m.api = Stub(pr_data, reviews, **kw).api
+    m.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: merge_base
     # Each phase is screened by its own call; a single run cannot produce both.
     p1, r1 = m.screen_pr("o/r", 1, ME, ignore, "1")
     p2, _ = m.screen_pr("o/r", 1, ME, ignore, "2")
     ok = bool(p1) == expect_p1 and bool(p2) == expect_p2
     if ok and expect_reason is not None:
         ok = bool(p1) and p1["reason"] == expect_reason
-    detail = "" if ok else f"  (got p1={bool(p1)} reason={(p1 or {}).get('reason')} p2={bool(p2)})"
+    if ok and expect_changeset is not None:
+        ok = bool(p1) and p1.get("changeset") == expect_changeset
+    if ok and expect_comments is not None:
+        ok = bool(p1) and len(p1.get("unreviewed_comments") or []) == expect_comments
+    detail = "" if ok else (
+        f"  (got p1={bool(p1)} reason={(p1 or {}).get('reason')}"
+        f" changeset={(p1 or {}).get('changeset')} p2={bool(p2)})"
+    )
     print(("PASS " if ok else "FAIL ") + name + detail)
     results.append(ok)
 
 
 # --- Phase 1 triggers: never-reviewed, or a comment after my last review ------
 check("p1 never-reviewed (requested)",
-      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed")
+      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
+      expect_changeset="mb1..h1")
+# A never-reviewed PR has no review of mine to bound the conversation, so every
+# thing another participant said is still pending for this reviewer: the review
+# and the issue comment both come back.
+check("p1 never-reviewed still returns other people's comments",
+      pr(requested_reviewers=[{"login": ME}]), [review("other", "COMMENTED")],
+      True, False, "never-reviewed", expect_changeset="mb1..h1", expect_comments=2,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "please also handle X")])
+check("p1 never-reviewed excludes my own comments",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, False, "never-reviewed", expect_comments=0,
+      issue_comments=[comment(ME, "2026-02-01T00:00:00Z", "my note")])
 check("p1 comment after my review (no @mention needed)",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], True, False,
       "comments-since-my-review",
@@ -129,7 +154,16 @@ check("p1 my own later comment does not re-trigger",
       issue_comments=[comment(ME, "2026-02-01T00:00:00Z")])
 check("p1 head moved, nobody spoke -> re-review the delta",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
-      True, False, "head-moved-since-my-review")
+      True, False, "head-moved-since-my-review",
+      expect_changeset="old..h1")
+check("p1 changeset falls back to base..head when no merge base",
+      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
+      expect_changeset="b1..h1", merge_base=None)
+check("p1 comment after my review carries the delta too",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED", sha="prev")],
+      True, False, "comments-since-my-review",
+      expect_changeset="prev..h1",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
 check("p1 head moved + comment -> comment reason wins (comments lead the delta)",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
       True, False, "comments-since-my-review",

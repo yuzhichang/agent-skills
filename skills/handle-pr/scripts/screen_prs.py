@@ -85,6 +85,61 @@ def gh(args: list[str], timeout: int = 120) -> str:
     return proc.stdout
 
 
+def git(args: list[str], timeout: int = 120) -> str | None:
+    """Run git in the current working copy. None means "could not answer" — a
+    screening failure here degrades the changeset, it never aborts the run."""
+    try:
+        proc = subprocess.run(
+            ["git", *args], capture_output=True, text=True, timeout=timeout
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def default_resolve_merge_base(number: int, base_ref: str, base_sha: str, head_sha: str) -> str | None:
+    """merge-base(base, head) in the working copy, fetching the two refs if needed.
+
+    Screening runs inside the clone, so both commits are usually already local.
+    When they are not, fetch the same two refs a reviewer worktree would and
+    retry once. Returns None when the merge base cannot be established.
+    """
+    found = git(["merge-base", base_sha, head_sha])
+    if found:
+        return found
+    git(["fetch", "--no-tags", "upstream", f"+refs/pull/{number}/head:refs/remotes/upstream/pr/{number}"], timeout=300)
+    if base_ref:
+        git(["fetch", "--no-tags", "upstream", f"+refs/heads/{base_ref}:refs/remotes/upstream/{base_ref}"], timeout=300)
+    return git(["merge-base", base_sha, head_sha])
+
+
+resolve_merge_base = default_resolve_merge_base
+
+
+def changeset(number: int, base_ref: str, base_sha: str, head_sha: str, last_reviewed_sha: str | None) -> tuple[str, str]:
+    """The exact range the reviewer must read, as `<from>..<to>`.
+
+    Never left to the orchestrator to derive: a hand-built range is how a
+    review drifts onto code the PR did not touch.
+
+    - I reviewed this head already -> only the delta since that review.
+    - I reviewed an older head -> that review's SHA up to the new head.
+    - I never reviewed it -> merge-base(base, head)..head, so commits that only
+      landed on the base branch are excluded. If the merge base cannot be
+      resolved, fall back to base..head and say so via the second return value.
+    """
+    if last_reviewed_sha:
+        if last_reviewed_sha == head_sha:
+            return f"{head_sha}..{head_sha}", "none"
+        return f"{last_reviewed_sha}..{head_sha}", "previous-review"
+    start = resolve_merge_base(number, base_ref, base_sha, head_sha)
+    if start:
+        return f"{start}..{head_sha}", "merge-base"
+    return f"{base_sha}..{head_sha}", "base"
+
+
 def _page_items(page) -> list:
     if isinstance(page, list):
         return page
@@ -321,6 +376,7 @@ def base_entry(pr: dict) -> dict:
         "author": (pr.get("user") or {}).get("login") or "",
         "head_sha": ((pr.get("head") or {}).get("sha")) or "",
         "base_ref": ((pr.get("base") or {}).get("ref")) or "",
+        "base_sha": ((pr.get("base") or {}).get("sha")) or "",
         "labels": [label.get("name") for label in pr.get("labels") or [] if label.get("name")],
     }
 
@@ -385,38 +441,56 @@ def phase1_entry(
 
     # I have never reviewed it: the candidate set means I am a requested reviewer.
     if not mine:
+        review_range, range_from = changeset(
+            pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], None
+        )
+        # No review of mine bounds the conversation, so every comment from
+        # another participant is still unanswered for this reviewer. Returned
+        # raw for the same reason as below: classifying them is the reviewer's
+        # job, not the script's.
+        others = comments_since(repo, pr.get("number"), me, "", reviews)
         return {
             **entry,
             "reason": "never-reviewed",
             "last_reviewed_sha": None,
             "last_reviewed_at": None,
-            "unreviewed_comments": [],
+            "changeset": review_range,
+            "changeset_from": range_from,
+            "unreviewed_comments": others,
             "checks": checks,
         }, ""
 
     last = mine[-1]
     my_last_at = last.get("submitted_at") or ""
+    last_sha = last.get("commit_id")
+    review_range, range_from = changeset(
+        pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], last_sha
+    )
     others = comments_since(repo, pr.get("number"), me, my_last_at, reviews)
     if others:
         return {
             **entry,
             "reason": "comments-since-my-review",
-            "last_reviewed_sha": last.get("commit_id"),
+            "last_reviewed_sha": last_sha,
             "last_reviewed_at": my_last_at,
             "last_review_state": last.get("state"),
+            "changeset": review_range,
+            "changeset_from": range_from,
             "unreviewed_comments": others,
             "checks": checks,
         }, ""
 
     # The head moved past the commit I reviewed: the author pushed something
     # new, so the delta needs a fresh review even if nobody spoke.
-    if (last.get("commit_id") or "") != entry["head_sha"]:
+    if (last_sha or "") != entry["head_sha"]:
         return {
             **entry,
             "reason": "head-moved-since-my-review",
-            "last_reviewed_sha": last.get("commit_id"),
+            "last_reviewed_sha": last_sha,
             "last_reviewed_at": my_last_at,
             "last_review_state": last.get("state"),
+            "changeset": review_range,
+            "changeset_from": range_from,
             "unreviewed_comments": [],
             "checks": checks,
         }, ""
@@ -482,6 +556,7 @@ def render_text(result: dict) -> str:
                 "never-reviewed": "  (never reviewed)",
             }[item["reason"]]
             lines.append(f"  #{item['number']}  {item['title']}  [{item['reason']}]{extra}")
+            lines.append(f"    changeset {item['changeset']}  (from {item['changeset_from']})")
         else:
             lines.append(f"  #{item['number']}  {item['title']}  [approved {item['approved_at']}]")
         lines.append(f"    {item['url']}")

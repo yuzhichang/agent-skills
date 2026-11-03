@@ -38,6 +38,8 @@ What this `--phase 1` run does:
   - I have never left a review on it (so I am only a requested reviewer), or
   - someone else commented or reviewed after my last review. Those comments are returned **raw** in `unreviewed_comments`; whether any is an objection or a question is the LLM's call, made during review — the script never classifies them.
   - the head moved past the commit I last reviewed, even when nobody spoke. Reason `head-moved-since-my-review`, with `last_reviewed_sha` set, so the review covers only that delta. A comment since my review outranks it: that case is emitted as `comments-since-my-review` and carries both the comments and the delta.
+- Emits the review range as `changeset: "<from>..<to>"` plus `changeset_from`, on every Phase 1 entry. `<from>` is merge-base(base, head) when I never reviewed the PR and my last reviewed SHA otherwise; `changeset_from` says which (`merge-base`, `previous-review`, or `base` when the merge base could not be resolved). This is the only scope the reviewer gets — the orchestrator relays it verbatim and adds nothing.
+- Includes `unreviewed_comments` on every entry, including `never-reviewed`: with no review of mine to bound the thread, everything another participant said is still pending. It is empty only when nobody spoke.
 - Treats the latest run per `(app, name)` on the head as the gate: a failure a newer run of the same workflow superseded is not counted, a re-run that failed again is. Checks matching `--ignore-check` (default `(?i)coderabbit`) are not CI gates.
 - Re-polles `mergeable` when it is unknown; a PR whose conflict status never resolves is skipped, because "conflict-free" cannot be confirmed.
 
@@ -75,14 +77,11 @@ git -C <repo> fetch upstream <base>
 git -C <repo> worktree add --detach "$HOME/pr-review/pr-<n>" refs/remotes/upstream/pr/<n>
 ```
 
-Give each subagent: worktree path, repo, PR number, head SHA, base SHA, the last-reviewed SHA from the screening JSON (or `none`), the `unreviewed_comments` list when the reason is `comments-since-my-review`, and the Reviewer contract below pasted verbatim into its prompt.
+Give each subagent only what the screening JSON supplies, copied verbatim: worktree path, repo, PR number, head SHA, `changeset`, `changeset_from`, `unreviewed_comments` when it is non-empty, and the Reviewer contract below pasted verbatim into its prompt.
 
-Measure the diff before dispatch with `git -C <worktree> diff --stat <base-sha>..HEAD | tail -1`, using the merge-base SHA you pass to the reviewer, and size the dispatch on those numbers, never on the `size:` label alone:
+The changeset is the whole scope, and the script computes it: `<from>..<to>`, where `<from>` is merge-base(base, head) for a never-reviewed PR and my last reviewed SHA otherwise. Relay that string and nothing else about the range.
 
-- **small** (≤ ~1500 changed lines and ≤ 20 files): also inline the full `git diff merge-base..head` into the prompt. The reviewer then spends its turns on analysis instead of discovery.
-- **large** (either threshold exceeded): never inline the diff. Pass the changed-file list with per-file line counts and the production-hunk list, and tell the reviewer to skip test-file internals, because the contract's budget cannot cover a full read of that diff.
-
-An unmeasured diff is never inlined: pasting one that does not fit spends the reviewer's whole context before it reads a single hunk.
+Never characterize the change yourself. Do not measure the diff, do not summarize it, do not list changed files or per-file line counts, do not say whether it is large or small, do not name the files you think matter, and never inline diff content. Any of those is the orchestrator inventing scope the script did not emit, and the reviewer then reviews the orchestrator's guess instead of the PR. The reviewer runs `git diff <changeset>` in its own worktree and sizes its own read.
 
 ### Reviewer contract
 
@@ -91,7 +90,8 @@ publish, clean up — and no external principles file exists. Supplement, never 
 language-specific system rules found in the repo (e.g. `AGENTS.md`).
 
 **Scope**
-- Review `merge-base..head`, never `baseRefOid..head`; re-review only `last-reviewed-SHA..head`.
+- The changeset in your prompt is your entire scope. Read it with `git -C <worktree> diff <changeset>`; never widen it to `baseRefOid..head`, and never add a file or a hunk the changeset does not contain.
+- Size your own read from that diff. When it is large, prioritize production hunks and skip test-file internals; add a changed-file list only if you need one.
 
 **Minimal change** — the best code is the code never written.
 
@@ -114,7 +114,7 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 - Hard stop at 8 minutes of tool use: if the review is not done, publish the findings you have plus `incomplete: <what is left>`, then return. A partial published review beats silence.
 - Spend turns, not calls. Issue the reads you already know you need — the hunks, the helper bodies, the call-site greps, the PR and review API reads — together in a single turn when they are independent. A turn is expensive because every later turn re-reads the whole growing context before it can answer; a call is cheap. Reading a single file alone is correct when it is genuinely the only evidence needed, or when the next read depends on what this one returns — not when it is one of several reads you already know you need.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
-- When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work.
+- When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work. Those comments are the answer to them, not a description of the diff.
 
 **Findings**
 - Report only `P0` (critical) and `P1` (major) findings. `P0` = data loss, a security hole, or broken core behavior; `P1` = a major correctness or contract violation with a user-visible effect. Never report `P2` (minor) or below: no style, naming, formatting, test naming, optional cleanups, or "would be nicer" notes.
@@ -157,7 +157,7 @@ git -C <repo> worktree prune
 
 ## 3. Watchdog and takeover
 
-A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Use the narrowest stop the harness offers — one scoped to this conversation's sub-agents, never a general task kill that could reach another conversation's work. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal) and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
+A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Use the narrowest stop the harness offers — one scoped to this conversation's sub-agents, never a general task kill that could reach another conversation's work. Re-dispatch once with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal), reviewing the same `changeset` the screening JSON gave the reviewer, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
 
 Takeover is the only path on which the orchestrator posts anything, and only for a PR whose reviewer is confirmed dead and whose handle is stopped.
 
@@ -188,5 +188,6 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind — the reviewer removes its own, and §3 cleans up after a dead one
+- describe the changeset to the reviewer: no diff stat, no file list, no line counts, no inlined diff, no characterization of size or risk
 - surface an ineligible PR anywhere in the output
 - screen Phase 2 at round start, in the same pass as Phase 1, or more than once per round
