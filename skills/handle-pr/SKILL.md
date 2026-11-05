@@ -169,7 +169,7 @@ After every §2–§3 reviewer has published, screen Phase 2 by the single comma
 python3 scripts/screen_prs.py --phase 2 --format json
 ```
 
-Only PRs that run returns qualify. Phase 2 treats the latest state-changing review (`APPROVED` or `REQUEST_CHANGES`) on the current head as authoritative; a later `COMMENTED` review does not revoke an approval. A PR you left in `REQUEST_CHANGES` is not a reminder until you review the fixed head and approve it. A PR that was closed or merged mid-round is not a reminder, even if an earlier round listed it.
+Only PRs that run returns qualify. A PR whose title contains `WIP` is never a merge reminder. Phase 2 treats the latest state-changing review (`APPROVED` or `REQUEST_CHANGES`) on the current head as authoritative; a later `COMMENTED` review does not revoke an approval. A PR you left in `REQUEST_CHANGES` is not a reminder until you review the fixed head and approve it. A PR that was closed or merged mid-round is not a reminder, even if an earlier round listed it.
 
 ## Final response
 

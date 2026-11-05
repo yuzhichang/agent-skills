@@ -11,6 +11,8 @@ Selection algorithm (computed, not judged):
         returned verbatim; whether they are an objection or a question is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
+      - its title is not a work in progress (no "WIP" word: a WIP PR is never
+        a merge reminder, whatever its approval state), and
       - label `ci`, my latest state-changing review is APPROVED on the current head, and every
         check is completed with none failed or pending. Readiness is taken from
         the approval marker alone; review bodies and other people's review states
@@ -61,6 +63,11 @@ FAILED_STATUS_STATES = {"failure", "error"}
 # A check name is only a gate when its latest run for the head failed. Older
 # runs of the same (app, name) are reported as superseded, never as failures.
 DEFAULT_IGNORE_CHECK = r"(?i)coderabbit"
+
+# A work-in-progress PR is never a merge reminder, even if it is approved: the
+# title says the author has not finished. Matched as a word so titles that merely
+# contain the letters (e.g. "swipe") are not swept in.
+WIP_TITLE = re.compile(r"(?i)\bwip\b")
 
 MAX_COMMENTS = 40
 MAX_BODY_CHARS = 2000
@@ -518,6 +525,8 @@ def phase2_entry(
     when selecting the latest state-changing review. A later APPROVED or
     CHANGES_REQUESTED review on the current head determines readiness.
     """
+    if WIP_TITLE.search(entry["title"]):
+        return None, "WIP in title"
     if "ci" not in entry["labels"]:
         return None, "missing ci label"
     if not mine:

@@ -210,6 +210,14 @@ check("p2 does not parse my inline comments for blockers",
       inline_comments=[comment(ME, "2026-01-02T00:00:00Z", "P0: data loss")])
 check("p2 clean text passes",
       pr(), [review(ME, "APPROVED", body="No blocking findings.")], False, True)
+# A work-in-progress title is never a merge reminder, however approved it is.
+check("p2 WIP title is not merge-ready",
+      pr(title="WIP refactor(ingestion): consolidate helpers"), [review(ME, "APPROVED")],
+      False, False)
+check("p2 wip title is case-insensitive",
+      pr(title="wip: still drafting"), [review(ME, "APPROVED")], False, False)
+check("p2 title with wip inside a word is not WIP",
+      pr(title="swipe gesture support"), [review(ME, "APPROVED")], False, True)
 
 # --- Skips / CI gates --------------------------------------------------------
 check("skip draft", pr(draft=True), [review(ME, "APPROVED")], False, False)
