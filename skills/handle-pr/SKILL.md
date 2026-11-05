@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then fire-and-forget one detached background reviewer per PR — it outlives the orchestrator's turn and publishes its own review (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks) — take a single snapshot of the sessions dispatched or adopted, and screen Phase 2 once (merge-ready) for merge reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then fire-and-forget one detached background reviewer per PR — it outlives the orchestrator's turn and publishes its own review (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks) — sweep every reviewer session whatever round started it (exited+published is cleaned and reported as a review, exited+failed is cleaned and reported as abnormal, running is left alone), and screen Phase 2 once (merge-ready) for merge reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -9,11 +9,11 @@ Run from inside the repository you are reviewing. The repo comes from that worki
 
 ## Round order — one screen per phase, in this order
 
-Dispatch is fire-and-forget. A reviewer runs as its own detached process and publishes on its own schedule, so the round does not wait for it: the orchestrator screens, dispatches, takes one status snapshot, and moves on. Waiting on a handle is exactly the coupling that detached sessions exist to remove.
+Dispatch is fire-and-forget. A reviewer runs as its own detached process and publishes on its own schedule, so the round does not wait for it: the orchestrator screens, dispatches, sweeps, and moves on. Waiting on a handle is exactly the coupling that detached sessions exist to remove.
 
 - §1 screen **Phase 1** (once, at round start).
-- §2 dispatch one reviewer per Phase 1 PR, or adopt a live one. The reviewer verifies, posts, approves, labels `ci`, and removes its own worktree — after dispatch the round never contacts it again.
-- §3 take one status snapshot, report it, and remove the leftovers of every reviewer whose review is complete.
+- §2 dispatch one reviewer per Phase 1 PR, or adopt one that is still running. The reviewer verifies, posts, approves, labels `ci`, and removes its own worktree — after dispatch the round never contacts it again.
+- §3 sweep **every** reviewer session, whatever round started it: exited-and-published is cleaned and reported as a review, exited-and-failed is cleaned and reported as abnormal, running is left untouched.
 - §4 screen **Phase 2** once, immediately, and report merge reminders.
 
 Never screen Phase 1 and Phase 2 in the same call, and never screen Phase 2 at the round start — that list would be missing everything §2 approves. Screening it right after dispatch is correct precisely because it reports only what already landed: a reviewer dispatched this round has not published yet, so it cannot appear as a reminder until a later round. That is expected, not a gap.
@@ -79,14 +79,16 @@ For each Phase 1 PR, before creating anything, look for the session named `pr-re
 | Found | Recorded head | Action |
 |---|---|---|
 | no session | — | dispatch a new reviewer |
-| running | equals the screened head SHA | **adopt**: do not dispatch. Include it in this round's status snapshot (§3) like any other reviewer, and report it from `<key>/status.txt` once it publishes |
-| running | differs from the screened head SHA | `stop` it by name, remove its worktree, then dispatch for the current head |
-| running, no `dispatch.txt` | unknown | cannot prove which head it covers: `stop` it, clean up, dispatch |
-| finished | any | read `<key>/status.txt`. A `published` line means the review already landed — do not dispatch, report it, then clean up (§3). No status file: check the PR's reviews first — a review of mine on this head SHA means an earlier round published and already cleaned; otherwise no review landed, so dispatch |
+| running | equals the screened head SHA | **adopt**: do not dispatch. It appears under *In flight* in this round's response, and §3 reaps it once it exits |
+| running | differs from the screened head SHA | **do not dispatch, do not stop**: the running reviewer is still the owner of this PR. Report it under *In flight*; once it exits, its review either lands on the head it was given or §3 reaps it as *Abnormal* and the next round dispatches for the current head |
+| running, no `dispatch.txt` | unknown | same: leave it running and report *In flight*. An unknown head is not grounds to kill a live reviewer |
+| exited | — | reap it first with §3's cleanup (exited state is the permission), resolving the outcome on GitHub: a review of mine on this head SHA means it published — report it under *Review results*, do not dispatch; otherwise it failed — report *Abnormal* and dispatch a fresh reviewer |
 
 Because the name carries the repository, a session that happens to share a number with a PR in another repository can never collide with this one, and the listing needs no cross-repository disambiguation.
 
-Adoption is why a round interrupted mid-flight does not double-review: the next round's screen may list the same PR again, the session name is already taken, and the round picks the reviewer up instead of spawning a rival that would post a second review on the same head.
+Adoption is why a round interrupted mid-flight does not double-review: the next round's screen may list the same PR again, the session is still running, and the round picks it up instead of spawning a rival that would post a second review on the same head.
+
+A running session is never stopped here, whatever head it was started for: stopping it is what §3 forbids. An exited one is reaped by the same rule §3 applies to every session — clean up, then classify by GitHub — so a dead reviewer never lingers and never blocks a fresh dispatch.
 
 ### Dispatch preflight
 
@@ -211,52 +213,47 @@ git -C <repo> worktree prune
 
 - Your return channel is a file, not a reply: write exactly one status line and no findings text to `$HOME/pr-review/<key>/status.txt` (`<key>` is given verbatim in your prompt) as your final action — `<n> published <REQUEST_CHANGES|COMMENT|already-published> approve=<yes|no> label=<yes|no> worktree=<removed|failed> incomplete=<none|what is left>`. Write it even when posting failed, with `published` replaced by the failure and `incomplete=<what is left>`; a missing file is indistinguishable from a reviewer that died.
 
-## 3. Status snapshot, then clean up what finished
+## 3. Reap every reviewer session — three outcomes, nothing else
 
-Take **one** snapshot of every session this round dispatched or adopted, report it in the final response, and for every PR whose review is complete, remove that reviewer's leftovers. This is a single read, not a loop: no sleep, no repeated polling, no waiting for a terminal state.
+Take **one** snapshot of **every** reviewer session that exists, whatever round started it, and act on each session by exactly one of three rules:
 
-### Snapshot
+| Session state | Review on GitHub | Action | Reported under |
+|---|---|---|---|
+| exited | landed for me on this head SHA | clean up, report it | **Review results** |
+| exited | not landed | clean up, report it | **Abnormal** |
+| running | — | nothing: no stop, no cleanup, no wait | **In flight** (status only) |
 
-For each session named `pr-review-<key>`, read the harness's session listing once, and read `$HOME/pr-review/<key>/status.txt`:
+This is a single read, not a loop: no sleep, no repeated polling, no waiting for a terminal state. A session still running is left alone — it owns its directory and worktree, and the next round will reap it when it exits.
 
-| Reported as | Meaning |
-|---|---|
-| `dispatched`, started <duration> ago | this round created the session; it is still working |
-| `running`, started <duration> ago | adopted from an earlier round; it is still working |
-| `published <EVENT>` | its status file exists and the review already landed — report the event, then clean up |
-| `finished, no status` | the session ended without publishing; take over a review that exists on GitHub (§ below), otherwise let the next round re-dispatch |
+### Enumerate — every session, whatever round started it
 
-A session still working when the snapshot is taken is the normal outcome, not an error, and it is not a reason to delay Phase 2. The round's job ends when it has dispatched, reported, and cleaned up; the reviewer's job ends when it posts.
+A reviewer outlives the round that dispatched it, so "dispatched this round" is the wrong filter: a session from two rounds ago may have published ten minutes ago and still be sitting there with its worktree attached. Enumerate the harness's session listing once, keep every session whose name matches `pr-review-<key>` **for this repository**, and for each one establish two independent facts:
 
-### Clean up every completed review — no leftovers
+1. **Did the process exit?** From the listing.
+2. **Did the review land?** From GitHub: a review by me on that PR's current head SHA. Do not take `status.txt` as proof — it is the reviewer's own claim and can be missing, stale, or written before a failed post. Use `gh api repos/<repo>/pulls/<n>/reviews` and match my login plus the head SHA; `status.txt` is only a hint about what the reviewer believed.
 
-A published reviewer normally removes its own worktree, but it can die after posting, crash mid-cleanup, or leave its state directory behind. The orchestrator is the last line of defence: for **every PR reported under *Review results*** — and only for those — remove everything the reviewer created before finishing the round:
+Exited sessions are the ones to act on. Running sessions are untouched regardless of how long they have been going — a reviewer at minute twelve is slow, not failed.
+
+Also reap orphaned state: a `$HOME/pr-review/<key>` directory with no session in the listing belongs to a reviewer that exited and was never cleaned. Resolve it by the same GitHub check — landed means *Review results*, not landed means *Abnormal*.
+
+### Clean up — exited sessions only, both outcomes
 
 ```bash
 key="<repo-slug>-<n>"
-# 1. stop the session by name "pr-review-$key" — only if it is still listed
 git -C <repo> worktree remove --force "$HOME/pr-review/$key/pr" 2>/dev/null || true
 git -C <repo> worktree prune
 rm -rf "$HOME/pr-review/$key"
 ```
 
-The stop is the same named-session stop §2 and the takeover path use; the rest are plain filesystem commands. Every step tolerates absence.
-
-Rules for this cleanup:
-
-- **Completed reviews only.** A reviewer that is still running owns its directory and worktree; deleting them under it corrupts an in-flight review. Clean up a live reviewer's directory only after it publishes and is stopped.
-- **Cleanup is not a repair.** Do not run `worktree remove` on a PR that is not in *Review results* this round — an adopted reviewer still working, or a dead one the next round will replace, must keep its state so the next round can resume or take over.
+- **Exited is the permission to clean.** A running reviewer's directory and worktree are in use; deleting them corrupts an in-flight review. Never stop a running reviewer to "clean it up" — that is the round fighting its own fire-and-forget contract.
+- **Clean both outcomes.** A reviewer that died without publishing has no reason to keep its worktree; the next round re-dispatches from a fresh one. Do not preserve dead state "in case".
 - **Idempotent.** Every command tolerates absence: a reviewer that already removed its own worktree, or a directory already gone, is a success, not an error.
-- **Never delete the review.** The published review, approval and `ci` label on GitHub are the deliverable; only local processes, worktrees and scratch files are removed.
-- Removing `$HOME/pr-review/<key>` also removes `dispatch.txt` and `status.txt`. That is correct: once the review is on GitHub, the next round's *Adopt or dispatch* sees a review on the head SHA and does not need them.
+- **Never delete the review.** The published review, approval and `ci` label on GitHub are the deliverable. Only local processes, worktrees and scratch files are removed.
+- Removing `$HOME/pr-review/<key>` also removes `dispatch.txt` and `status.txt`. That is correct: completion is decided by GitHub, and a PR with no session and no review is re-dispatched by the next round's *Adopt or dispatch*.
 
-### Takeover — a next round's job, never this round's
+### Nothing to take over this round
 
-A reviewer that never publishes leaves a trace the next round can act on: a `pr-review-<key>` session that is finished or absent, a `dispatch.txt` older than **10 minutes**, and no review from me on that head SHA. That combination is a dead reviewer, and the next round may stop it, re-dispatch once under the same name with `finish within 4 minutes, changed hunks only`, and — if the replacement also dies — take over: review, verify and publish myself (comment, approval, `ci` label, worktree removal) over the same `changeset`, stating in the posted review that it was done under a reduced scope.
-
-The round that dispatched a reviewer never takes it over. It has no evidence yet: minutes-old and still running is normal, and stopping it would be the opposite of fire-and-forget. Stop by session name `pr-review-<key>`, which reaches only that session, never a general kill that could take another conversation's work. Never review in parallel with a reviewer that is still running.
-
-Takeover is the only path on which the orchestrator posts anything, and only for a PR whose reviewer is confirmed dead and whose session is stopped.
+Because an exited reviewer is reaped immediately, no dead session survives into the next round, and no takeover machinery is needed: the next round finds no session, no directory, and (for the failed case) no review, so *Adopt or dispatch* simply dispatches a fresh reviewer. Only when the same PR's reviewers have failed in consecutive rounds — visible as repeated *Abnormal* entries for that PR — may the orchestrator take over itself: review, verify and publish (comment, approval, `ci` label, worktree removal) over the same `changeset`, stating in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer that is still running.
 
 ## 4. Merge reminders — screen Phase 2 once, here
 
@@ -272,15 +269,16 @@ Only PRs that run returns qualify. A PR whose title contains `WIP` is never a me
 
 ## Final response
 
-Exactly three sections, in this order:
+Exactly four sections, in this order. The first three are one line per reviewer session this round reaped or left running; the fourth is the merge reminders.
 
-1. **Dispatched** — one line per PR this round dispatched or adopted: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and its state from the §3 snapshot — `dispatched`/`running`/passing how long it has been going, `published <EVENT>`, or `finished, no status`. This section says nothing about findings: they are not known yet, and a running reviewer's findings must never be guessed.
-2. **Review results** — only PRs whose review landed this round, including ones adopted from an interrupted round: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, the published event, and a link to the posted review. Do not restate, summarize, group, or rank the findings: the review on GitHub is the deliverable, and the reviewers own it. Every PR listed here has had its session, worktree and `$HOME/pr-review/<key>` directory removed by §3 before this response is written — check that list against the cleanup you ran, and never list a PR you did not clean. When no review landed, the whole subsection is `None yet.`
-3. **Merge reminders** — `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and check status. If none qualify, `No merge reminders.`
+1. **Review results** — every exited session whose review landed: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, the event it published, and a link to the posted review. Includes reviews published by sessions from earlier rounds, not only this round's. Do not restate, summarize, group, or rank the findings: the review on GitHub is the deliverable, and the reviewers own it. Its session, worktree and `$HOME/pr-review/<key>` directory are already removed before this response is written — never list a PR you did not clean. When none landed, the section is `No reviews completed.`
+2. **In flight** — every session still running, this round's or an earlier round's: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and how long it has been running. Nothing about findings — they are unknown, and a running reviewer's findings must never be guessed. When none are running, the section is `No reviewers running.`
+3. **Abnormal** — every exited session that did not publish, plus every orphaned state directory: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, what was found (no review on this head, or leftover state with no session), and that it has been cleaned up and will be re-dispatched next round. This is the only place a failure is ever reported; never fold it into *Review results* and never hide it. When none, the section is `No abnormal reviewers.`
+4. **Merge reminders** — `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and check status. If none qualify, `No merge reminders.`
 
-If Phase 1 returned nothing eligible, the entire response is `No PRs reviewed this round.` — no empty sections.
+If Phase 1 returned nothing eligible **and** the §3 sweep found no sessions at all, the entire response is `No PRs reviewed this round.` — no empty sections. A sweep that finds sessions from earlier rounds always prints its sections, even when Phase 1 was empty.
 
-Every status line comes from `$HOME/pr-review/<key>/status.txt`, written by the reviewer. Report `published` only when that file says so; a reviewer still running is reported as running, never as published and never with findings. If a reviewer published but its file is missing, read the review it posted on GitHub and remove its worktree yourself rather than reporting from memory.
+Completion is decided by GitHub, never by `status.txt`: a session is in *Review results* only when a review by me exists on its PR's current head SHA. `status.txt` is a hint about what the reviewer believed, not evidence that the post succeeded.
 
 Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes, no reasons for skipping.
 
@@ -291,8 +289,9 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - review in the orchestrator while a reviewer for that PR is alive, or post on its behalf
 - collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
-- leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a PR reported under *Review results* — the reviewer removes its own worktree, and §3 cleans up every completed review
-- clean up a reviewer that is still running, or a PR that is not in *Review results* — its state is what the next round resumes or takes over from
+- leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a session that has exited — the reviewer removes its own worktree, and §3 reaps every exited session, published or not
+- stop, clean up, or wait on a reviewer that is still running — it owns its directory and worktree, and §3 leaves it untouched
+- report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
 - wait on a dispatched reviewer: no polling loop, no sleep-until-finished, no holding the round open for a status file. Take one snapshot (§3), report it, and screen Phase 2
 - dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session on the screened head — adopt it
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
