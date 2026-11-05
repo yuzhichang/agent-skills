@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then fire-and-forget one detached background reviewer per PR — it outlives the orchestrator's turn and publishes its own review (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks) — sweep every reviewer session whatever round started it, judging completion by the reviewer's own status file rather than by GitHub (exited+published is cleaned and reported as a review, exited+failed or no summary is cleaned and reported as abnormal, a running session on a superseded head is stopped and reported as abnormal, running on the current head is left alone), and screen Phase 2 once (merge-ready) for merge reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then fire-and-forget one detached background reviewer per PR — it outlives the orchestrator's turn and publishes its own review (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks) — sweep every reviewer session whatever round started it, judging completion by the reviewer's own status file rather than by GitHub (exited+published is cleaned and reported as a review, exited+failed or no summary is cleaned and reported as abnormal, a running session that cannot prove it holds the current head is stopped and reported as abnormal, only a provably current runner is left alone), and screen Phase 2 once (merge-ready) for merge reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -13,7 +13,7 @@ Dispatch is fire-and-forget. A reviewer runs as its own detached process and pub
 
 - §1 screen **Phase 1** (once, at round start).
 - §2 dispatch one reviewer per Phase 1 PR; adopt a session that is still running on that PR's current head; stop and replace one whose recorded head is superseded. The reviewer verifies, posts, approves, labels `ci`, and removes its own worktree — after dispatch the round never contacts it again.
-- §3 sweep **every** reviewer session, whatever round started it: exited-and-published is cleaned and reported as a review, exited-and-failed is cleaned and reported as abnormal, a running session on a superseded head is stopped and reported as abnormal (stale), and a running session on the current head is left untouched.
+- §3 sweep **every** reviewer session, whatever round started it: exited-and-published is cleaned and reported as a review, exited-and-failed is cleaned and reported as abnormal, a running session that cannot prove it holds the current head (different SHA, PR absent from the screen, or no dispatch record) is stopped and reported as abnormal (stale), and only a running session proven current is left untouched.
 - §4 screen **Phase 2** once, immediately, and report merge reminders.
 
 Never screen Phase 1 and Phase 2 in the same call, and never screen Phase 2 at the round start — that list would be missing everything §2 approves. Screening it right after dispatch is correct precisely because it reports only what already landed: a reviewer dispatched this round has not published yet, so it cannot appear as a reminder until a later round. That is expected, not a gap.
@@ -81,14 +81,14 @@ For each Phase 1 PR, before creating anything, look for the session named `pr-re
 | no session | — | dispatch a new reviewer (after §3 has reaped any exited one, which is why this row means "no session and no directory") |
 | running | equals the screened head SHA | **adopt**: do not dispatch. It appears under *In flight* in this round's response, and §3 reaps it once it exits |
 | running | differs from the screened head SHA | **stop and reap it, then dispatch**: §3 handles this as a stale running session — its review would land on a superseded commit, so it is stopped and cleaned, reported under *Abnormal* (stale), and this round dispatches a reviewer for the current head |
-| running, no `dispatch.txt` | unknown | leave it running and report *In flight*. An unknown head is not grounds to kill a live reviewer |
+| running, no `dispatch.txt` | unverifiable | **stop and reap it**, then dispatch: an unprovable head cannot be shown to be current, so it is handled as stale (§3, reported as stale-unverified) |
 | exited | — | reap it first with §3's cleanup (exited state is the permission), classifying by its `status.txt`: a `published` line means it completed — report it under *Review results*, do not dispatch; missing or non-`published` means it failed — report *Abnormal* and dispatch a fresh reviewer |
 
 Because the name carries the repository, a session that happens to share a number with a PR in another repository can never collide with this one, and the listing needs no cross-repository disambiguation.
 
 Adoption is why a round interrupted mid-flight does not double-review: the next round's screen may list the same PR again, the session is still running, and the round picks it up instead of spawning a rival that would post a second review on the same head.
 
-A running session is stopped here only when its recorded head is provably stale — the one exception §3 allows. An exited one is reaped by the same rule §3 applies to every session — read `status.txt`, then clean up — so a dead reviewer never lingers and never blocks a fresh dispatch.
+A running session is stopped here unless it proves it holds the screened head — a stale, missing, or unverifiable head all fall to the same stop-and-replace, which is the only exception §3 allows. An exited one is reaped by the same rule §3 applies to every session — read `status.txt`, then clean up — so a dead reviewer never lingers and never blocks a fresh dispatch.
 
 ### Dispatch preflight
 
@@ -218,33 +218,33 @@ git -C <repo> worktree prune
 
 ## 3. Reap every reviewer session — four outcomes, nothing else
 
-Take **one** snapshot of **every** reviewer session that exists, whatever round started it, and act on each session by exactly one of four rules. Everything here is decided from local state: the session listing and the reviewer's own files under `$HOME/pr-review/<key>/`. **No GitHub call is needed or wanted** — whether the review was actually posted is not this section's question; whether the reviewer finished and left its summary is.
+Take **one** snapshot of **every** reviewer session that exists, whatever round started it, and act on each session by exactly one of four rules. Everything here is decided from local state: the session listing, the reviewer's own files under `$HOME/pr-review/<key>/`, and the head SHA §1 returned. **No GitHub call is needed or wanted** — whether the review was actually posted is not this section's question; whether the reviewer finished and left its summary is.
 
-| Session state | Head it holds vs. the screened head | Summary file | Action | Reported under |
+| Session state | Head it holds | Summary file | Action | Reported under |
 |---|---|---|---|---|
 | exited | — | line starts with `published` | clean up, report it | **Review results** |
 | exited | — | line starts with `failed`, or no file | clean up, report it | **Abnormal** |
-| running | equal, or unknown | — | nothing: no stop, no cleanup, no wait | **In flight** (status only) |
-| running | **stale** (`dispatch.txt` differs) | — | stop it, clean up, report it. No replacement is dispatched here: a stale session for a Phase 1 PR was already replaced in §2, so one still standing belongs to a PR this round did not dispatch | **Abnormal** (stale) |
+| running | current | — | nothing: no stop, no cleanup, no wait | **In flight** (status only) |
+| running | **stale** | — | stop it, clean up, report it | **Abnormal** (stale) |
 
 This is a single read, not a loop: no sleep, no repeated polling, no waiting for a terminal state. A running session holding the current head is left alone — it owns its directory and worktree, and the next round will reap it when it exits. A running session holding a superseded head is not: its review would land on a commit the PR has already moved past, so it is stopped rather than allowed to finish.
 
 ### Enumerate — every session, whatever round started it
 
-A reviewer outlives the round that dispatched it, so "dispatched this round" is the wrong filter: a session from two rounds ago may have finished ten minutes ago and still be sitting there with its worktree attached. Enumerate the harness's session listing once, keep every session whose name matches `pr-review-<key>` **for this repository**, and for each one establish two independent facts from local state alone:
+A reviewer outlives the round that dispatched it, so "dispatched this round" is the wrong filter: a session from two rounds ago may have finished ten minutes ago and still be sitting there with its worktree attached. Enumerate the harness's session listing once, keep every session whose name matches `pr-review-<key>` **for this repository**, and for each one establish three facts from local state alone:
 
 1. **Did the process exit?** From the listing.
-2. **Which head did it take on?** Read the head SHA recorded in `$HOME/pr-review/<key>/dispatch.txt` at dispatch time, and compare it with the head SHA §1's screening JSON reported for that PR. A different SHA means the reviewer is working on a commit the PR has already moved past. A session whose PR is not in the screening output has no known current head — treat it as unknown, not stale.
+2. **Which head did it take on, and is that head still current?** Read the SHA in `$HOME/pr-review/<key>/dispatch.txt`. Compare it with the head SHA §1's screening JSON returned for that PR. Equal means current. Different means stale. **A PR absent from the screening output counts as stale too** — this round did not return that PR, so its reviewer's work is no longer being asked for and its head cannot be shown to be current. Absence from the output is a stale verdict, never "unknown".
 3. **Did it leave a summary?** Read `$HOME/pr-review/<key>/status.txt`. A line starting with `published` means it ran to completion and posted its review; a line starting with `failed`, or no file at all, means it did not. This is the completion signal — the reviewer writes it as its final action, so it exists only when the reviewer reached its own end.
 
 Two situations are acted on:
 
 - **Exited** — classify by the summary file, whatever head it covered, and reap it.
-- **Running with a stale head** — stop it, reap it, and report it as a stale abnormal. Its review would target a commit the PR has moved past, so letting it finish produces a review nobody asked for on the wrong diff. There is no summary to read yet; the stop is the reason it goes under *Abnormal*.
+- **Running with a stale head** — stop it, reap it, and report it as a stale abnormal. Its review would target a commit the PR has moved past — or a PR this round no longer selects — so letting it finish produces a review nobody asked for. There is no summary to read yet; the stop is the reason it goes under *Abnormal*.
+
+The only running session left alone is one that *proves* it is current: `dispatch.txt` exists and its SHA equals the head §1 returned for that same PR. Everything else is stale — a different SHA, a PR missing from the screening output, or no `dispatch.txt` at all, which leaves the head unverifiable and therefore unprovable. Report that last case under *Abnormal* as stale (unverified) so it is distinguished from a proven mismatch. A reviewer at minute twelve is slow, not failed; a reviewer working on a request this round no longer makes, or on a head nobody can name, is neither.
 
 §2 applies the same stop-and-replace to every stale session it meets while handling a Phase 1 PR. So a stale session that survives into §3 belongs to a PR this round did not dispatch — one that dropped out of Phase 1, or one another session started. §3 stops and reaps it, and dispatches nothing: a replacement is only ever created for a PR the screening JSON returned.
-
-A running session holding the current head, or one whose `dispatch.txt` is missing (so staleness cannot be proven), is untouched regardless of how long it has been going — a reviewer at minute twelve is slow, not failed. Absence of evidence for staleness is never grounds to kill a live reviewer.
 
 §3 makes no GitHub call. The one GitHub read in the whole round is §2's preflight, kept solely as a dedup guard: an earlier round may have published and then cleaned up its status file, and that check is what stops the next round from reviewing the same head twice.
 
@@ -307,7 +307,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a session that has exited — the reviewer removes its own worktree, and §3 reaps every exited session, published or not
-- stop, clean up, or wait on a reviewer that is still running **on the current head** — it owns its directory and worktree, and §3 leaves it untouched. The single exception is a reviewer whose `dispatch.txt` proves it holds a superseded head: stop it, reap it, report it as abnormal (stale)
+- leave a running reviewer alive unless it proves it is current — `dispatch.txt` must exist and match the head §1 returned for that PR. A different SHA, a PR missing from the screening output, or no `dispatch.txt` are all stale: stop it, reap it, report it as abnormal (stale)
 - report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
 - dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session, whatever head it was started for — leave it running and report *In flight*
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
