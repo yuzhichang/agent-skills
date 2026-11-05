@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then delegate each review to a detached background reviewer session (`codebuddy --bg`, immune to an orchestrator interrupt) that verifies its own findings and publishes them itself (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks), while the orchestrator only watches reviewer liveness; after every Phase 1 reviewer has finished, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "One round of the upstream PR handling loop for a GitHub repo. Screen Phase 1 (needs review) with a deterministic Python script, then delegate each review to a detached background reviewer session that outlives the orchestrator's turn and verifies its own findings and publishes them itself (`REQUEST_CHANGES` when a P0/P1 survives, plain `COMMENT` otherwise, then `--approve` plus the `ci` label when nothing blocks), while the orchestrator only watches reviewer liveness; after every Phase 1 reviewer has finished, screen Phase 2 once (merge-ready) and report reminders. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -51,19 +51,29 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 One reviewer subagent per PR, at most **five** running at once. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
 
-Dispatch every reviewer as a **detached background session** (`codebuddy --bg`) and keep the session name it returns. Neither a blocking `Agent()` nor a background one is suitable: a blocking call hangs the current turn, and a background `Agent()` is registered as a member of this session's team, so one `/model` switch, `Esc`, or any turn abort stops every live member — the reviewer dies silently, returns nothing, and the round starts over from zero. A `--bg` session is a separate process reparented to init (verify with `ps -o ppid= -p <pid>` returning `1`), so it keeps running and finishes its publish even when the orchestrator's turn is killed.
+Dispatch every reviewer as a **detached background session**: a separate OS process, not a subagent that shares this conversation's lifetime. Keep the session name it returns.
+
+This is a hard requirement, not a preference. A subagent launched from this turn — blocking or backgrounded — belongs to this conversation: a model switch, an interrupt, or any turn abort tears it down silently. It returns nothing, leaves no record, and the round has to start over. A detached session outlives the turn, so it keeps working and finishes its publish even when the orchestrator is interrupted.
+
+Whatever launcher the harness provides, the session must satisfy all three:
+
+1. **Its own process, reparented away from this CLI.** Verify once per round: the session's parent PID is `1` (`ps -o ppid= -p <pid>`). A child of this process is not detached.
+2. **Named**, so the round can address it by `pr-review-<n>` and stop only that one.
+3. **Launchable from the repository directory** with an arbitrary prompt, and reachable afterwards by listing sessions. A launcher that refuses untrusted or home directories must be run from the repo root.
 
 Verification, posting, approving, labelling and worktree cleanup all belong to the reviewer, not to you. The orchestrator never collects, merges, ranks, duplicates or relays reviewer findings: the review published on GitHub is the deliverable, and the reviewer's single status line is the only thing that comes back.
 
 ### Heartbeat — liveness only, every 30 seconds
 
-While any reviewer is live, poll every session every **30 seconds** and log one line per reviewer per beat: `<n> <head> dispatched` at dispatch, `<n> alive` on each beat, and `<n> published|dead|timeout` when it ends. Poll the detached sessions, not a task handle:
+While any reviewer is live, poll every session every **30 seconds** and log one line per reviewer per beat: `<n> <head> dispatched` at dispatch, `<n> alive` on each beat, and `<n> published|dead|timeout` when it ends. Poll the sessions themselves, never a subagent or task handle — that handle does not exist for a detached process.
 
-```bash
-codebuddy agents --jobs --all --cwd <repo>   # JSON array; match on "name"
-```
+Read liveness from the harness's session listing, filtered to this repository and **including finished sessions**:
 
-`state: "working"` is alive no matter how long the reviewer has been working. `state: "done"` means the process finished — read the status file (next section); a `done` session with no status file is a reviewer that died without publishing. A name that is missing from `--all` output on two consecutive beats is dead, not slow — go to §3. (`codebuddy ps` shows the same sessions as a table with `busy`/`idle`, but a finished `--bg` session drops out of the job list, so `--all` is the reliable read.)
+- **running / busy** — alive, no matter how long it has been working.
+- **finished** — read the status file (next section). A finished session with no status file is a reviewer that died without publishing.
+- **absent from the listing** on two consecutive beats — dead, not slow; go to §3.
+
+Two traps: a listing that hides completed sessions makes a finished reviewer look dead, and a per-session log file is empty for a detached process, so neither log output nor a task registry is evidence of anything. Only the listing plus `$HOME/pr-review/status/<n>.txt` are.
 
 A heartbeat is the orchestrator's only concurrent duty. Keep it inside the polling loop: never wait on one blocking call for a verdict, and never start collecting findings while other reviewers are still working.
 
@@ -85,7 +95,7 @@ git -C <repo> worktree add --detach "$HOME/pr-review/pr-<n>" refs/remotes/upstre
 
 ### Dispatch command — prompt on disk, status on disk
 
-A detached session cannot return a value to this conversation, so both ends of the exchange go through files:
+A detached process cannot return a value to this conversation, so both ends of the exchange go through files:
 
 ```bash
 mkdir -p "$HOME/pr-review/status"
@@ -94,12 +104,14 @@ cat > "$HOME/pr-review/prompt-<n>.md" <<'PROMPT'
 <PR data from the screening JSON, verbatim>
 <the Reviewer contract below, verbatim>
 PROMPT
-codebuddy --bg --name pr-review-<n> "$(cat "$HOME/pr-review/prompt-<n>.md")"
+<launcher> --name pr-review-<n> "$(cat "$HOME/pr-review/prompt-<n>.md")"
 ```
 
-The dispatch prints `backgrounded · <short-id> · pr-review-<n>`. Run it from the repository directory (`--bg` refuses a home or system directory that is not a trusted folder).
+Run the launcher from the repository directory, not from the home directory. Record the session identifier it prints and the name `pr-review-<n>`.
 
-The prompt's last instruction is the reviewer's return channel: write the single status line to `$HOME/pr-review/status/<n>.txt` before it exits. The orchestrator reads that file; it never scrapes logs (`codebuddy logs <name>` stays empty for a `--bg` session).
+If you do not already know the launcher, consult this harness's own documentation for starting a named background session that survives the current turn — do not substitute an in-turn subagent because its command shape is more familiar.
+
+The prompt's last instruction is the reviewer's return channel: write the single status line to `$HOME/pr-review/status/<n>.txt` before it exits. The orchestrator reads that file; it never scrapes session logs, which are not a reliable record of a detached process.
 
 Give each reviewer only what the screening JSON supplies, copied verbatim: worktree path, repo, PR number, head SHA, `changeset`, `changeset_from`, `unreviewed_comments` when it is non-empty, and the Reviewer contract below pasted verbatim into its prompt.
 
@@ -181,9 +193,9 @@ git -C <repo> worktree prune
 
 ## 3. Watchdog and takeover
 
-A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Stop it by name — `codebuddy stop pr-review-<n>` — which reaches only that session, never a general kill that could take another conversation's work. Re-dispatch once under a new name with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, `codebuddy stop` it before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal), reviewing the same `changeset` the screening JSON gave the reviewer, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
+A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Stop it by session name — `pr-review-<n>` — which reaches only that session, never a general kill that could take another conversation's work. Re-dispatch once under a new name with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it by name before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal), reviewing the same `changeset` the screening JSON gave the reviewer, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
 
-A detached reviewer survives an orchestrator interrupt, so a round interrupted mid-flight leaves live sessions behind. On the next round, §2's preflight and the `pr-review-<n>` name catch them: if the session is still `working` and its review is not yet on the head SHA, adopt it instead of dispatching a second reviewer for the same PR.
+A detached reviewer survives an orchestrator interrupt, so a round interrupted mid-flight leaves live sessions behind. On the next round, §2's preflight and the `pr-review-<n>` name catch them: if the session is still running and its review is not yet on the head SHA, adopt it instead of dispatching a second reviewer for the same PR.
 
 Takeover is the only path on which the orchestrator posts anything, and only for a PR whose reviewer is confirmed dead and whose session is stopped.
 
@@ -216,7 +228,8 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind — the reviewer removes its own, and §3 cleans up after a dead one
-- dispatch a reviewer with `Agent()` (blocking or `run_in_background`) — it is a team member of this session and dies with the turn; use `codebuddy --bg`
+- dispatch a reviewer as anything tied to this conversation's lifetime — blocking, backgrounded, or a task handle — because all of them die with the turn; only a detached session survives
+- encode a specific CLI, agent API, or tool name into this skill: the requirement is a detached, named, listable session, and each harness satisfies it its own way
 - describe the changeset to the reviewer: no diff stat, no file list, no line counts, no inlined diff, no characterization of size or risk
 - surface an ineligible PR anywhere in the output
 - screen Phase 2 at round start, in the same pass as Phase 1, or more than once per round
