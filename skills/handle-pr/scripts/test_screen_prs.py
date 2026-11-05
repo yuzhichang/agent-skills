@@ -225,6 +225,13 @@ check("skip conflict", pr(mergeable=False, mergeable_state="dirty"), [], False, 
 check("skip merged", pr(state="closed", merged_at="2026-01-01T00:00:00Z"), [], False, False)
 check("p1 failing check blocks review", pr(), [], False, False,
       runs=[run(conclusion="failure")])
+# Phase 1 reviews the diff, so a run still in flight does not hold it back.
+check("p1 pending check does not block review",
+      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed")
+check("p1 pending check still emits changeset",
+      pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
+      expect_changeset="mb1..h1",
+      runs=[run(status="in_progress", conclusion=None)])
 check("ignore coderabbit status context",
       pr(), [review(ME, "APPROVED")], False, True,
       statuses=[{"context": "CodeRabbit", "state": "failure", "updated_at": "2026-01-02T00:00:00Z"}])

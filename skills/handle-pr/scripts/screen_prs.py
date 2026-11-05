@@ -4,7 +4,8 @@
 Selection algorithm (computed, not judged):
 
   candidates = (open AND review-requested:me) UNION (open AND reviewed-by:me)
-  drop any candidate that is a draft, conflicts, or has a failing / pending check
+  drop any candidate that is a draft, conflicts, or has a failing check
+  (Phase 2 additionally drops a candidate with a pending check)
   Phase 1 (review) keeps a candidate when either
       - I have never left a review on it, or
       - someone else commented after my last review. The raw comments are
@@ -399,12 +400,13 @@ def base_entry(pr: dict) -> dict:
     }
 
 
-def gate_reason(checks: dict) -> str:
-    """Shared CI gate for both phases: a failing or pending check blocks. Phase 1
-    requires green checks too, so a run in flight is left for the next round."""
+def gate_reason(checks: dict, phase: str) -> str:
+    """CI gate per phase. A failing check always blocks. A pending check only
+    blocks Phase 2 (merge-ready): Phase 1 reviews the diff, which a run still in
+    flight cannot change, so a pending check is not a reason to skip a review."""
     if checks["failed"]:
         return "failing check: " + ", ".join(c["name"] for c in checks["failed"])
-    if checks["pending"]:
+    if phase == "2" and checks["pending"]:
         return "pending check: " + ", ".join(c["name"] for c in checks["pending"])
     return ""
 
@@ -453,7 +455,7 @@ def screen_pr(
 def phase1_entry(
     repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict
 ) -> tuple[dict | None, str]:
-    reason = gate_reason(checks)
+    reason = gate_reason(checks, "1")
     if reason:
         return None, reason
 
@@ -545,7 +547,7 @@ def phase2_entry(
     if last.get("state") != "APPROVED":
         return None, f"my latest state-changing review is {last.get('state')}, not APPROVED"
 
-    reason = gate_reason(checks)
+    reason = gate_reason(checks, "2")
     if reason:
         return None, reason
     if checks["total"] == 0:

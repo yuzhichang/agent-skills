@@ -34,13 +34,13 @@ Eligibility is a fixed set of rules, so it is computed, not judged. Do not decid
 What this `--phase 1` run does:
 
 - Builds a candidate set from `gh pr list --search` over two server-side filters — `review-requested:<user>` UNION `reviewed-by:<user>` — deduplicated by number. That set is an index only: a confirmed draft or conflict in the list row is dropped cheaply, and every other candidate is re-read from REST (`state`, `merged_at`, `draft`, `mergeable`, head SHA, reviews, checks, comments) before it can be emitted, so a stale list hit never leaks out.
-- Returns each open, non-draft, conflict-free PR with no failing or pending check where either
+- Returns each open, non-draft, conflict-free PR with no failing check where either
   - I have never left a review on it (so I am only a requested reviewer), or
   - someone else commented or reviewed after my last review. Those comments are returned **raw** in `unreviewed_comments`; whether any is an objection or a question is the LLM's call, made during review — the script never classifies them.
   - the head moved past the commit I last reviewed, even when nobody spoke. Reason `head-moved-since-my-review`, with `last_reviewed_sha` set, so the review covers only that delta. A comment since my review outranks it: that case is emitted as `comments-since-my-review` and carries both the comments and the delta.
 - Emits the review range as `changeset: "<from>..<to>"` plus `changeset_from`, on every Phase 1 entry. `<from>` is merge-base(base, head) when I never reviewed the PR and my last reviewed SHA otherwise; `changeset_from` says which (`merge-base`, `previous-review`, or `base` when the merge base could not be resolved). This is the only scope the reviewer gets — the orchestrator relays it verbatim and adds nothing.
 - Includes `unreviewed_comments` on every entry, including `never-reviewed`: with no review of mine to bound the thread, everything another participant said is still pending. It is empty only when nobody spoke.
-- Treats the latest run per `(app, name)` on the head as the gate: a failure a newer run of the same workflow superseded is not counted, a re-run that failed again is. Checks matching `--ignore-check` (default `(?i)coderabbit`) are not CI gates.
+- Treats the latest run per `(app, name)` on the head as the gate: a failure a newer run of the same workflow superseded is not counted, a re-run that failed again is. A failed check always blocks. A pending check does not block Phase 1 — the reviewer reads the diff, which a run in flight cannot change — so a PR whose checks are still running is reviewed now; Phase 2 still requires every check completed. Checks matching `--ignore-check` (default `(?i)coderabbit`) are not CI gates.
 - Re-polles `mergeable` when it is unknown; a PR whose conflict status never resolves is skipped, because "conflict-free" cannot be confirmed.
 
 An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debug` prints per-PR skip reasons to stderr — for diagnosis only, never for user-facing output.
