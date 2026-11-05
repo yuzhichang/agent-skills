@@ -72,17 +72,28 @@ def die(message: str) -> "NoReturn":
 
 
 def gh(args: list[str], timeout: int = 120) -> str:
-    try:
-        proc = subprocess.run(
-            ["gh", *args], capture_output=True, text=True, timeout=timeout
-        )
-    except FileNotFoundError:
-        die("gh CLI not found on PATH")
-    except subprocess.TimeoutExpired:
-        die(f"`gh {' '.join(args)}` timed out")
-    if proc.returncode != 0:
-        die(f"`gh {' '.join(args)}` failed: {proc.stderr.strip()}")
-    return proc.stdout
+    # GitHub intermittently returns 5xx on the commit status / check-runs
+    # endpoints. One transient failure must not abort the whole deterministic
+    # screen, so retry only server errors; real errors still die immediately.
+    transient_5xx = re.compile(r"HTTP [5][0-9][0-9]")
+    attempts = 0
+    while True:
+        try:
+            proc = subprocess.run(
+                ["gh", *args], capture_output=True, text=True, timeout=timeout
+            )
+        except FileNotFoundError:
+            die("gh CLI not found on PATH")
+        except subprocess.TimeoutExpired:
+            die(f"`gh {' '.join(args)}` timed out")
+        if proc.returncode == 0:
+            return proc.stdout
+        err = proc.stderr.strip()
+        if attempts < 5 and transient_5xx.search(err):
+            attempts += 1
+            time.sleep(attempts)
+            continue
+        die(f"`gh {' '.join(args)}` failed: {err}")
 
 
 def git(args: list[str], timeout: int = 120) -> str | None:
