@@ -49,9 +49,9 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 ## 2. Dispatch one reviewer per Phase 1 PR — the reviewer owns the whole tail
 
-One reviewer subagent per PR, at most **five** running at once. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
+One reviewer per PR, at most **five** running at once, counting adopted sessions. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
 
-Dispatch every reviewer as a **detached background session**: a separate OS process, not a subagent that shares this conversation's lifetime. Keep the session name it returns.
+Dispatch every reviewer as a **detached background session**: a separate OS process, not a subagent that shares this conversation's lifetime. The session name is fixed — `pr-review-<n>` — so the next round can find it and adopt it instead of starting a rival reviewer (see *Adopt or dispatch* below).
 
 This is a hard requirement, not a preference. A subagent launched from this turn — blocking or backgrounded — belongs to this conversation: a model switch, an interrupt, or any turn abort tears it down silently. It returns nothing, leaves no record, and the round has to start over. A detached session outlives the turn, so it keeps working and finishes its publish even when the orchestrator is interrupted.
 
@@ -65,7 +65,7 @@ Verification, posting, approving, labelling and worktree cleanup all belong to t
 
 ### Heartbeat — liveness only, every 30 seconds
 
-While any reviewer is live, poll every session every **30 seconds** and log one line per reviewer per beat: `<n> <head> dispatched` at dispatch, `<n> alive` on each beat, and `<n> published|dead|timeout` when it ends. Poll the sessions themselves, never a subagent or task handle — that handle does not exist for a detached process.
+While any reviewer is live — dispatched this round or adopted — poll every session every **30 seconds** and log one line per reviewer per beat: `<n> <head> dispatched` at dispatch, `<n> alive` on each beat, and `<n> published|dead|timeout` when it ends. Poll the sessions themselves, never a subagent or task handle — that handle does not exist for a detached process.
 
 Read liveness from the harness's session listing, filtered to this repository and **including finished sessions**:
 
@@ -77,13 +77,33 @@ Two traps: a listing that hides completed sessions makes a finished reviewer loo
 
 A heartbeat is the orchestrator's only concurrent duty. Keep it inside the polling loop: never wait on one blocking call for a verdict, and never start collecting findings while other reviewers are still working.
 
+### Adopt or dispatch — one live reviewer per PR
+
+Every reviewer owns the session name `pr-review-<n>`, and each dispatch records the head SHA it was started for in `$HOME/pr-review/dispatch-<n>.txt`. Those two facts make a live reviewer addressable, so a PR that already has one is never dispatched twice:
+
+For each Phase 1 PR, before creating anything, look for a session named `pr-review-<n>` in the harness's session listing:
+
+
+
+| Found | Recorded head | Action |
+|---|---|---|
+| no session | — | dispatch a new reviewer |
+| running | equals the screened head SHA | **adopt**: do not dispatch. Add it to the heartbeat set and report it from its status file like any other reviewer this round |
+| running | differs from the screened head SHA | `stop` it by name, remove its worktree, then dispatch for the current head |
+| finished | any | read `status/<n>.txt`. A `published` line means the review already landed — do not dispatch, and confirm against the PR's reviews before reporting it. A missing file or a non-`published` line means no review landed: clean up and dispatch |
+| name reused across repositories | any | a session started in another repo is not this PR's reviewer; the listing must be filtered to this repository before any name match counts |
+
+Adoption is why a round interrupted mid-flight does not double-review: the next round's screen may list the same PR again, the name already exists, and the round picks the reviewer up instead of spawning a rival that would post a second review on the same head.
+
 ### Dispatch preflight
 
-Before creating anything, re-read the PR and the worktree:
+After the adopt/dispatch decision, for a PR you are about to dispatch, re-read it and its worktree:
 
-- `gh api repos/<repo>/pulls/<n>/reviews` — if my latest review already sits on this head SHA, another round or session finished it; skip this PR instead of reviewing it twice.
+- `gh api repos/<repo>/pulls/<n>/reviews` — if my latest review already sits on this head SHA, another round or session finished it; do not dispatch, remove the stale worktree, and drop the PR from this round.
 - `~/pr-review/pr-<n>` may survive from an earlier or concurrent run. Reuse it only when `git -C … rev-parse HEAD` equals the head SHA and `git status --porcelain` is empty; otherwise `worktree remove --force` first, because `worktree add` fails on an existing path.
 - A concurrent session pruning `$HOME/pr-review` can also delete the worktree mid-round. A read failing on a missing path means the worktree is gone, not that the reviewer stalled: run `git worktree list` and recreate it before drawing any conclusion about the round.
+
+An adopted reviewer's worktree belongs to that reviewer: never remove, reset, or inspect-and-repair it from the orchestrator side.
 
 Create a throwaway worktree after the preflight, before reading anything:
 
@@ -100,6 +120,7 @@ A detached process cannot return a value to this conversation, so both ends of t
 ```bash
 mkdir -p "$HOME/pr-review/status"
 rm -f "$HOME/pr-review/status/<n>.txt"          # a stale line would read as success
+printf '%s\n' "<head_sha>" > "$HOME/pr-review/dispatch-<n>.txt"
 cat > "$HOME/pr-review/prompt-<n>.md" <<'PROMPT'
 <PR data from the screening JSON, verbatim>
 <the Reviewer contract below, verbatim>
@@ -108,6 +129,8 @@ PROMPT
 ```
 
 Run the launcher from the repository directory, not from the home directory. Record the session identifier it prints and the name `pr-review-<n>`.
+
+`dispatch-<n>.txt` holds the head SHA this session was started for. It is what distinguishes "a reviewer is already working on exactly this head" (adopt) from "a reviewer is working on a commit that has since been superseded" (stop and re-dispatch), so write it in the same breath as the dispatch — a running session with no record is an unknown head and is stopped, not adopted.
 
 If you do not already know the launcher, consult this harness's own documentation for starting a named background session that survives the current turn — do not substitute an in-turn subagent because its command shape is more familiar.
 
@@ -193,9 +216,9 @@ git -C <repo> worktree prune
 
 ## 3. Watchdog and takeover
 
-A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Stop it by session name — `pr-review-<n>` — which reaches only that session, never a general kill that could take another conversation's work. Re-dispatch once under a new name with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it by name before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal), reviewing the same `changeset` the screening JSON gave the reviewer, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
+A reviewer that exceeds **10 minutes** without publishing is stopped, not waited on. Stop it by session name — `pr-review-<n>` — which reaches only that session, never a general kill that could take another conversation's work. Re-dispatch once under the same name `pr-review-<n>` — the stop frees it, and keeping it is what lets a later round adopt the replacement — with the same prompt plus "finish within 4 minutes, changed hunks only", keeping the publish duties above; if the replacement also stalls, stop it by name before taking over, then review, verify, and publish yourself (comment, approval, `ci` label, worktree removal), reviewing the same `changeset` the screening JSON gave the reviewer, and state in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer you have not stopped. A round never blocks on one reviewer.
 
-A detached reviewer survives an orchestrator interrupt, so a round interrupted mid-flight leaves live sessions behind. On the next round, §2's preflight and the `pr-review-<n>` name catch them: if the session is still running and its review is not yet on the head SHA, adopt it instead of dispatching a second reviewer for the same PR.
+A detached reviewer survives an orchestrator interrupt, so a round interrupted mid-flight leaves live sessions behind. That is §2's *Adopt or dispatch* case, and it is the only reason a round may report a PR it did not dispatch itself: the session name and `dispatch-<n>.txt` identify it, the heartbeat covers it, and its status file supplies the line.
 
 Takeover is the only path on which the orchestrator posts anything, and only for a PR whose reviewer is confirmed dead and whose session is stopped.
 
@@ -213,7 +236,7 @@ Only PRs that run returns qualify. A PR whose title contains `WIP` is never a me
 
 Exactly two sections, in this order:
 
-1. **Review results** — only the PRs actually reviewed this round: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, the published event, and a link to the posted review. Do not restate, summarize, group, or rank the findings: the review on GitHub is the deliverable, and the reviewers own it. If nothing was eligible, the entire response is `No PRs reviewed this round.`
+1. **Review results** — only the PRs actually reviewed this round, including ones adopted from an interrupted round: `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, the published event, and a link to the posted review. Do not restate, summarize, group, or rank the findings: the review on GitHub is the deliverable, and the reviewers own it. If nothing was eligible, the entire response is `No PRs reviewed this round.`
 2. **Merge reminders** — `[#<number>](https://github.com/<repo>/pull/<number>)`, title, head SHA, and check status. If none qualify, `No merge reminders.`
 
 Every status line comes from `$HOME/pr-review/status/<n>.txt`, written by the reviewer. If a reviewer published but its file is missing, read the review it posted on GitHub and remove its worktree yourself rather than reporting from memory.
@@ -228,6 +251,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - collect, relay, or re-verify reviewer findings once the reviewer has published
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind — the reviewer removes its own, and §3 cleans up after a dead one
+- dispatch a second reviewer for a PR that already has a running `pr-review-<n>` session on the screened head — adopt it
 - dispatch a reviewer as anything tied to this conversation's lifetime — blocking, backgrounded, or a task handle — because all of them die with the turn; only a detached session survives
 - encode a specific CLI, agent API, or tool name into this skill: the requirement is a detached, named, listable session, and each harness satisfies it its own way
 - describe the changeset to the reviewer: no diff stat, no file list, no line counts, no inlined diff, no characterization of size or risk
