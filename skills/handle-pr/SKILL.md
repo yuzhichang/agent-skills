@@ -292,8 +292,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a session that has exited — the reviewer removes its own worktree, and §3 reaps every exited session, published or not
 - stop, clean up, or wait on a reviewer that is still running — it owns its directory and worktree, and §3 leaves it untouched
 - report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
-- wait on a dispatched reviewer: no polling loop, no sleep-until-finished, no holding the round open for a status file. Take one snapshot (§3), report it, and screen Phase 2
-- dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session on the screened head — adopt it
+- dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session, whatever head it was started for — leave it running and report *In flight*
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
 - dispatch a reviewer as anything tied to this conversation's lifetime — blocking, backgrounded, or a task handle — because all of them die with the turn; only a detached session survives
 - encode a specific CLI, agent API, or tool name into this skill: the requirement is a detached, named, listable session, and each harness satisfies it its own way
