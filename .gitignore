@@ -1,0 +1,6 @@
+# Python bytecode, regenerated on every run of the screening tests
+__pycache__/
+*.pyc
+
+# Local agent/editor state, never part of a skill
+.omc/
