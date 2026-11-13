@@ -10,7 +10,7 @@ Selection algorithm (computed, not judged):
       - I have never left a review on it, or
       - the PR author spoke after my last review. Only the author's own words
         count: another reviewer, a maintainer or a bot talking asks the author
-        to do nothing, so it is not a reason to re-review. The raw comments are
+        to do nothing, so it is not a reason to re-review. The replies are
         returned verbatim; whether the author's reply settles my finding is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
@@ -326,17 +326,18 @@ def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
     }
 
 
-def comments_since(
-    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict],
-    only_author: str | None = None,
+def author_replies_since(
+    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict], author: str
 ) -> list[dict]:
-    """Everything anyone else said after my last review — issue comments, inline
-    review comments, and other humans' reviews. Returned raw; the LLM judges
-    whether any of it is an objection or a question.
+    """What the PR author said after my last review — issue comments, inline
+    review comments, and the author's own review. Returned raw; the LLM judges
+    whether the reply settles my finding.
 
-    `only_author` restricts the result to that login. Phase 1 passes the PR
-    author because only the author can act on a review finding: a maintainer or
-    bot talking leaves the PR exactly as reviewable as it was."""
+    Only the author is collected, always: the author is the one participant who
+    can act on a review finding, so a maintainer, another reviewer or a bot
+    talking leaves the PR exactly as reviewable as it was. That is a rule of the
+    screen, not a knob — a round that also collected outside voices re-opens PRs
+    whose author has said nothing and never closes them."""
     events: list[dict] = []
     for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
         if (comment.get("created_at") or "") > my_last_at:
@@ -362,12 +363,11 @@ def comments_since(
                 }
             )
     for review in reviews:
-        login = (review.get("user") or {}).get("login") or ""
-        if login != me and (review.get("submitted_at") or "") > my_last_at:
+        if (review.get("submitted_at") or "") > my_last_at:
             events.append(
                 {
                     "kind": "review",
-                    "author": login,
+                    "author": (review.get("user") or {}).get("login") or "",
                     "state": (review.get("state") or "").upper(),
                     "at": review.get("submitted_at") or "",
                     "url": review.get("html_url") or "",
@@ -375,9 +375,7 @@ def comments_since(
                 }
             )
 
-    events = [e for e in events if e["author"] != me]
-    if only_author is not None:
-        events = [e for e in events if e["author"] == only_author]
+    events = [e for e in events if e["author"] == author and e["author"] != me]
     events.sort(key=lambda e: e["at"])
     for event in events[:MAX_COMMENTS]:
         if len(event["body"]) > MAX_BODY_CHARS:
@@ -473,13 +471,12 @@ def phase1_entry(
         review_range, range_from = changeset(
             pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], None
         )
-        # No review of mine bounds the conversation, so every comment from the
-        # author is still unanswered for this reviewer. Returned raw for the
-        # same reason as below: classifying them is the reviewer's job, not the
-        # script's. Other participants are excluded — they do not speak for the
-        # author's intent to change the code.
-        others = comments_since(
-            repo, pr.get("number"), me, "", reviews, only_author=entry["author"]
+        # No review of mine bounds the conversation, so everything the author
+        # said is still unanswered for this reviewer. Returned raw for the same
+        # reason as below: classifying it is the reviewer's job, not the
+        # script's.
+        others = author_replies_since(
+            repo, pr.get("number"), me, "", reviews, entry["author"]
         )
         return {
             **entry,
@@ -498,8 +495,8 @@ def phase1_entry(
     review_range, range_from = changeset(
         pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], last_sha
     )
-    others = comments_since(
-        repo, pr.get("number"), me, my_last_at, reviews, only_author=entry["author"]
+    others = author_replies_since(
+        repo, pr.get("number"), me, my_last_at, reviews, entry["author"]
     )
     if others:
         return {

@@ -119,6 +119,7 @@ def check(name, pr_data, reviews, expect_p1, expect_p2, expect_reason=None,
 
 
 # --- Phase 1 triggers: never-reviewed, or the author speaking after my review -
+# Only the author is collected, always — there is no mode that widens it.
 check("p1 never-reviewed (requested)",
       pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
       expect_changeset="mb1..h1")
