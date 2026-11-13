@@ -52,12 +52,13 @@ Dispatch every reviewer as a **detached background session**: a separate OS proc
 
 This is a hard requirement, not a preference. A subagent launched from this turn — blocking or backgrounded — belongs to this conversation: a model switch, an interrupt, or any turn abort tears it down silently. It returns nothing, leaves no record, and the round has to start over. A detached session outlives the turn, so it keeps working and finishes its publish even when the orchestrator is interrupted.
 
-Whatever launcher the harness provides, the session must satisfy all five:
+Whatever launcher the harness provides, the session must satisfy all six:
 
 1. **Its own process, reparented away from this CLI.** Verify once per round: the session's parent PID is `1` (`ps -o ppid= -p <pid>`). A child of this process is not detached.
 2. **Named after the repository and PR**, so the round can address it by `pr-review-<key>` and stop only that one. A bare PR number is not enough: the same number exists in every repository reviewed from this machine.
 3. **Launchable from the repository directory** with an arbitrary prompt, and reachable afterwards by listing sessions. A launcher that refuses untrusted or home directories must be run from the repo root.
 4. **A caller-supplied identity**, whenever the launcher accepts one. Never let the launcher mint it, and never let it come from the clock. Give the session an identity derived from `"<key>-<head_sha>"` — stable for one PR at one head, distinct across heads — and confirm after launch that no two live reviewers resolve to the same state location. Launchers commonly derive a session's identity from its creation time down to a coarse granularity, so several sessions started within the same window silently receive one identity, share one state record, and overwrite each other's progress while each still reports itself as running under its own name. Nothing about that failure looks like a crash: the listing shows both, the status file is simply never written, and the round reads the pair as merely slow.
+5. **An identity no live process already holds.** A deterministic identity is stable across rounds, which is exactly what makes re-dispatch tempting after a failed run — and exactly what corrupts the next one. A reviewer that reported a failure may still have a process alive: the session record says `done`, the supervisor has marked the job finished, and yet the node process is still there holding that session's state directory. Launching a new reviewer with the same identity then puts two processes on one state record: the newcomer sits at `starting…` for its whole life, never writes `status.txt`, and the round reads it as merely slow. Before every launch, look up the identity's live processes (`pgrep -f "<launcher> .*<identity>"`) and the process that actually owns the record (the job state's `pid`), not just the session listing's state. Any survivor must be gone before launch — stop it, then poll until `pgrep` returns nothing — and when it survives a stop request, terminate the PID directly rather than assuming the stop worked. Reusing an identity that a dead run left behind is the one case this forbids; when in doubt, derive a fresh identity and let the old record rot.
 5. **No inherited UI attribution.** A terminal-based IDE or agent UI exports variables that identify the pane, tab and window a process belongs to, plus the endpoint and token its hooks post to. A reviewer that inherits them attributes its own hook events to the pane that launched it, so that pane keeps reporting itself busy for the reviewer's whole lifetime even after the human's session there finished. Strip every variable carrying that UI's prefix before launch, and verify after launch that the child's environment no longer has them. Do not wait for the UI to fix its own hook guard: the guard may only recognize one agent's background-job marker, and a reviewer launched from that agent's territory then slips through.
 
 Verification, posting, approving, labelling and worktree cleanup all belong to the reviewer, not to you. The orchestrator never collects, merges, ranks, duplicates or relays reviewer findings: the review published on GitHub is the deliverable, and the reviewer's status file is the only thing that comes back.
@@ -123,6 +124,13 @@ rm -f "$HOME/pr-review/$key/status.txt"          # a stale line would read as su
 printf '%s\n' "<head_sha>" > "$HOME/pr-review/$key/dispatch.txt"
 # deterministic identity: one PR at one head, stable across re-runs of the same round
 sid="r$(printf '%s' "$key-<head_sha>" | md5sum | cut -c1-7)"
+# a failed run can leave a live process on this identity: it must be gone first
+if pgrep -f "<launcher> .*$sid" >/dev/null; then
+  <stop-command> "$sid" || true
+  for _ in $(seq 20); do pgrep -f "<launcher> .*$sid" >/dev/null || break; sleep 1; done
+  pkill -f "<launcher> .*$sid" || true      # survives its own stop: kill it
+  sleep 1
+fi
 # drop the launching UI's pane attribution: <ui-prefix> is that UI's variable prefix
 clean_env=()
 while IFS= read -r v; do clean_env+=(-u "${v%%=*}"); done \
@@ -137,9 +145,13 @@ env "${clean_env[@]}" <launcher> --name "pr-review-$key" <identity-flag> "$sid" 
 
 `<identity-flag>` is whatever the launcher calls a caller-supplied session identity, and `<ui-prefix>` is the launching UI's variable prefix — consult the launcher's and the UI's documentation rather than guessing either name. When the launcher has no identity flag, the requirement still holds in weaker form: dispatch one reviewer at a time, confirm each one's state location before starting the next, and treat any two reviewers sharing one location as a dispatch failure to stop and redo.
 
+The identity guard runs **before** the launch, not after: a session record marked `done` is not evidence that its process exited — a run that reported a failure can leave the node process alive holding that identity's state directory, so its own session record and job state both look finished while the process still owns the record. A second reviewer started on that identity never gets past `starting…`, writes no `status.txt`, and the round cannot tell it from a slow one. `pgrep` sees the process, the session listing does not; when the stop request answers "session not found" the process is still there, and only killing the PID ends it.
+
 Run the launcher from the repository directory, not from the home directory. Record the session identifier it prints and the name `pr-review-$key`.
 
 After dispatch, verify both properties rather than assuming them, reading each running reviewer's own process environment: no two reviewers may resolve to the same state location, and none may still carry a `<ui-prefix>` variable. A listing that shows distinct names proves nothing, because sessions sharing one state record still list separately, and a reviewer that kept the pane variables looks perfectly healthy until its hooks repaint a pane somewhere else.
+
+Also confirm the new reviewer is actually moving: a reviewer whose latest activity is still its creation time several minutes in is stalled, not busy. `starting…` for the whole of a round is the signature of an identity collision or of `npm exec` waiting on an MCP stdio handshake, and both look identical from the session listing alone. Check the process tree for a child that should not be there (`pgrep -P <pid>` for an `npm exec` or `node .../context7-mcp`), stop the reviewer, and report it under *Abnormal*.
 
 `dispatch.txt` holds the head SHA this session was started for. It is what distinguishes "a reviewer is already working on exactly this head" (adopt) from "a reviewer is working on a commit that has since been superseded" (stop and re-dispatch), so write it in the same breath as the dispatch — a running session with no record is an unknown head and is stopped, not adopted.
 
@@ -176,7 +188,7 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 - Follow open-code-review-delegate skill instrictions.
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
 - If the assigned PR metadata does not match what the worktree shows, publish the verdict `metadata-stale` as a comment instead of refreshing PR metadata yourself.
-- Do not use MCP tools: an MCP server cold-starts for tens of seconds (e.g. `npm exec @upstash/context7-mcp`). Read repository files only.
+- Do not use MCP tools, and never launch one yourself. This is a hard ban, not a cost hint: an MCP server cold-starts for tens of seconds, and `npm exec @upstash/context7-mcp` or any other package runner started as a tool call does not merely run slowly — it blocks on a stdio handshake that never completes, so the whole reviewer stalls until it is killed and publishes nothing. Read repository files only. If a task looks like it needs a documentation lookup, answer from the worktree or report the uncertainty instead.
 - Use only the tools your prompt names. Never invoke a tool whose name you are guessing at: a rejected call costs a full turn and returns nothing. If a tool you need is not named, do the work with the ones that are.
 
 **Budget**
@@ -275,7 +287,7 @@ git -C <repo> worktree prune
 rm -rf "$HOME/pr-review/$key"
 ```
 
-A stopped stale session must be gone from the listing before its worktree is removed; deleting files under a process that is still winding down leaves the tree half-removed. Poll only that one session until it disappears — this is the only wait in the round, and it is bounded by the stop itself, not by the reviewer's work.
+A stopped stale session must be gone from the listing before its worktree is removed; deleting files under a process that is still winding down leaves the tree half-removed. Poll only that one session until it disappears — this is the only wait in the round, and it is bounded by the stop itself, not by the reviewer's work. Verify by process, not by record: `pgrep -f "<launcher> .*<identity>"` must return nothing. The stop command can answer "session not found" while the node process is still alive under that identity, in which case the record is already gone and the process is the only thing left to kill — `pkill` it and re-check before removing anything under `$HOME/pr-review/<key>`.
 
 - **Exited — or provably stale — is the permission to clean.** A running reviewer's directory and worktree are in use; deleting them without stopping it corrupts an in-flight review. The only running reviewer this round may stop is one whose `dispatch.txt` proves its head is superseded. Everything else is left alone — that is the round honouring its own fire-and-forget contract.
 - **Clean both outcomes.** A reviewer that died without writing its summary has no reason to keep its worktree; the next round re-dispatches from a fresh one. Do not preserve dead state "in case".
@@ -324,6 +336,8 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a session that has exited — the reviewer removes its own worktree, and §3 reaps every exited session, published or not
 - leave a running reviewer alive unless it proves it is current — `dispatch.txt` must exist and match the head §1 returned for that PR. A different SHA, a PR missing from the screening output, or no `dispatch.txt` are all stale: stop it, reap it, report it as abnormal (stale)
 - let the launcher mint a reviewer's identity when it accepts one from the caller, and never trust a dispatch that has not been checked for two reviewers sharing one state location or for a reviewer still carrying the launching UI's pane variables
+- launch a reviewer on an identity that a live process still holds — check `pgrep` for the identity and the job record's `pid` before every launch, because a run that reported failure can leave its process alive after its session record is already `done`
+- leave a reviewer at `starting…` for a whole round: check its process tree for an `npm exec` child, stop it, and report it under *Abnormal* rather than reading it as slow
 - report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
 - dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session, whatever head it was started for — leave it running and report *In flight*
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
@@ -333,3 +347,4 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - surface an ineligible PR anywhere in the output
 - drop a PR from the round because "my review is already on this head" while an author reply is newer than that review — the review proves a commit was read, never that the reply was answered
 - screen Phase 2 at round start, in the same call as Phase 1, or more than once per round
+- let a reviewer start an MCP server or a package runner: `npm exec <pkg>` blocks on a stdio handshake that never completes, and the reviewer stalls until killed. The contract bans MCP tools outright; the orchestrator checks for the child process
