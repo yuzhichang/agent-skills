@@ -52,11 +52,13 @@ Dispatch every reviewer as a **detached background session**: a separate OS proc
 
 This is a hard requirement, not a preference. A subagent launched from this turn — blocking or backgrounded — belongs to this conversation: a model switch, an interrupt, or any turn abort tears it down silently. It returns nothing, leaves no record, and the round has to start over. A detached session outlives the turn, so it keeps working and finishes its publish even when the orchestrator is interrupted.
 
-Whatever launcher the harness provides, the session must satisfy all three:
+Whatever launcher the harness provides, the session must satisfy all five:
 
 1. **Its own process, reparented away from this CLI.** Verify once per round: the session's parent PID is `1` (`ps -o ppid= -p <pid>`). A child of this process is not detached.
 2. **Named after the repository and PR**, so the round can address it by `pr-review-<key>` and stop only that one. A bare PR number is not enough: the same number exists in every repository reviewed from this machine.
 3. **Launchable from the repository directory** with an arbitrary prompt, and reachable afterwards by listing sessions. A launcher that refuses untrusted or home directories must be run from the repo root.
+4. **A caller-supplied identity**, whenever the launcher accepts one. Never let the launcher mint it, and never let it come from the clock. Give the session an identity derived from `"<key>-<head_sha>"` — stable for one PR at one head, distinct across heads — and confirm after launch that no two live reviewers resolve to the same state location. Launchers commonly derive a session's identity from its creation time down to a coarse granularity, so several sessions started within the same window silently receive one identity, share one state record, and overwrite each other's progress while each still reports itself as running under its own name. Nothing about that failure looks like a crash: the listing shows both, the status file is simply never written, and the round reads the pair as merely slow.
+5. **No inherited UI attribution.** A terminal-based IDE or agent UI exports variables that identify the pane, tab and window a process belongs to, plus the endpoint and token its hooks post to. A reviewer that inherits them attributes its own hook events to the pane that launched it, so that pane keeps reporting itself busy for the reviewer's whole lifetime even after the human's session there finished. Strip every variable carrying that UI's prefix before launch, and verify after launch that the child's environment no longer has them. Do not wait for the UI to fix its own hook guard: the guard may only recognize one agent's background-job marker, and a reviewer launched from that agent's territory then slips through.
 
 Verification, posting, approving, labelling and worktree cleanup all belong to the reviewer, not to you. The orchestrator never collects, merges, ranks, duplicates or relays reviewer findings: the review published on GitHub is the deliverable, and the reviewer's status file is the only thing that comes back.
 
@@ -118,14 +120,25 @@ key="<repo-slug>-<n>"                      # same key the worktree used
 mkdir -p "$HOME/pr-review/$key"
 rm -f "$HOME/pr-review/$key/status.txt"          # a stale line would read as success
 printf '%s\n' "<head_sha>" > "$HOME/pr-review/$key/dispatch.txt"
+# deterministic identity: one PR at one head, stable across re-runs of the same round
+sid="r$(printf '%s' "$key-<head_sha>" | md5sum | cut -c1-7)"
+# drop the launching UI's pane attribution: <ui-prefix> is that UI's variable prefix
+clean_env=()
+while IFS= read -r v; do clean_env+=(-u "${v%%=*}"); done \
+  < <(env | grep "^<ui-prefix>")
 cat > "$HOME/pr-review/$key/prompt.md" <<'PROMPT'
 <PR data from the screening JSON, verbatim>
 <the Reviewer contract below, verbatim>
 PROMPT
-<launcher> --name "pr-review-$key" "$(cat "$HOME/pr-review/$key/prompt.md")"
+env "${clean_env[@]}" <launcher> --name "pr-review-$key" <identity-flag> "$sid" \
+  "$(cat "$HOME/pr-review/$key/prompt.md")"
 ```
 
+`<identity-flag>` is whatever the launcher calls a caller-supplied session identity, and `<ui-prefix>` is the launching UI's variable prefix — consult the launcher's and the UI's documentation rather than guessing either name. When the launcher has no identity flag, the requirement still holds in weaker form: dispatch one reviewer at a time, confirm each one's state location before starting the next, and treat any two reviewers sharing one location as a dispatch failure to stop and redo.
+
 Run the launcher from the repository directory, not from the home directory. Record the session identifier it prints and the name `pr-review-$key`.
+
+After dispatch, verify both properties rather than assuming them, reading each running reviewer's own process environment: no two reviewers may resolve to the same state location, and none may still carry a `<ui-prefix>` variable. A listing that shows distinct names proves nothing, because sessions sharing one state record still list separately, and a reviewer that kept the pane variables looks perfectly healthy until its hooks repaint a pane somewhere else.
 
 `dispatch.txt` holds the head SHA this session was started for. It is what distinguishes "a reviewer is already working on exactly this head" (adopt) from "a reviewer is working on a commit that has since been superseded" (stop and re-dispatch), so write it in the same breath as the dispatch — a running session with no record is an unknown head and is stopped, not adopted.
 
@@ -170,12 +183,13 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 - Hard stop at 8 minutes of tool use: if the review is not done, publish the findings you have plus `incomplete: <what is left>`, then return. A partial published review beats silence.
 - Spend turns, not calls. Issue the reads you already know you need — the hunks, the helper bodies, the call-site greps, the PR and review API reads — together in a single turn when they are independent. A turn is expensive because every later turn re-reads the whole growing context before it can answer; a call is cheap. Reading a single file alone is correct when it is genuinely the only evidence needed, or when the next read depends on what this one returns — not when it is one of several reads you already know you need.
 - Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
-- When the screening reason is `comments-since-my-review`, judge the raw `unreviewed_comments` yourself: re-review only the threads that are objections or questions to you; a comment that is not either is not work. Those comments are the answer to them, not a description of the diff.
+- When the screening reason is `comments-since-my-review`, read my own last review body first (`gh api repos/<repo>/pulls/<n>/reviews`), then judge each raw `unreviewed_comments` entry against it. A reply from the author or a maintainer that answers my `P0`/`P1` is work in exactly one way: decide whether it settles the finding. It settles when the code changed, or when the reply gives a reason the finding is out of this PR's scope — an informed scoping decision that defers the work elsewhere is enough, because the author owns that call. A comment that neither objects nor asks nor answers anything I raised is not work.
 
 **Findings**
 - Report only `P0` (critical) and `P1` (major) findings. `P0` = data loss, a security hole, or broken core behavior; `P1` = a major correctness or contract violation with a user-visible effect. Never report `P2` (minor) or below: no style, naming, formatting, test naming, optional cleanups, or "would be nicer" notes.
 - Verify every finding's provenance against the base SHA before it reaches the review body: show `Introduced by PR: yes/no`, base evidence, head evidence, and the new dependency or defect that makes it in scope. Missing any of these means do not post it. Your own confidence is not evidence.
 - Do not repeat fixed findings; state a fix in one sentence. Write all PR comments in English.
+- A finding I already posted is not a new finding, and restating it is never the answer to a reply. Once the author or a maintainer has explicitly scoped it out — agreeing it is real, deferring it to a follow-up, and naming the reason — the finding is closed for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker.
 - The only blockers are an unresolved `P0` or `P1`. With none, write "No blocking findings." and stop.
 - Never post a `P0` or `P1` as `COMMENT`: a comment leaves the PR neither blocked nor approved, so the merge button stays green and the next Phase 2 screen sees no state change.
 
@@ -233,7 +247,7 @@ This is a single read, not a loop: no sleep, no repeated polling, no waiting for
 
 A reviewer outlives the round that dispatched it, so "dispatched this round" is the wrong filter: a session from two rounds ago may have finished ten minutes ago and still be sitting there with its worktree attached. Enumerate the harness's session listing once, keep every session whose name matches `pr-review-<key>` **for this repository**, and for each one establish three facts from local state alone:
 
-1. **Did the process exit?** From the listing.
+1. **Did the process exit?** From the listing. The name is supposed to admit one session per PR; two live sessions carrying it are a dispatch fault from an earlier round, not an ordinary state — stop the one whose head is not current, and if neither proves current, stop both and report them as duplicate.
 2. **Which head did it take on, and is that head still current?** Read the SHA in `$HOME/pr-review/<key>/dispatch.txt`. Compare it with the head SHA §1's screening JSON returned for that PR. Equal means current. Different means stale. **A PR absent from the screening output counts as stale too** — this round did not return that PR, so its reviewer's work is no longer being asked for and its head cannot be shown to be current. Absence from the output is a stale verdict, never "unknown".
 3. **Did it leave a summary?** Read `$HOME/pr-review/<key>/status.txt`. A line starting with `published` means it ran to completion and posted its review; a line starting with `failed`, or no file at all, means it did not. This is the completion signal — the reviewer writes it as its final action, so it exists only when the reviewer reached its own end.
 
@@ -308,6 +322,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - approve while a `P0` or `P1` is unresolved
 - leave a worktree behind, or a `$HOME/pr-review/<key>` directory, for a session that has exited — the reviewer removes its own worktree, and §3 reaps every exited session, published or not
 - leave a running reviewer alive unless it proves it is current — `dispatch.txt` must exist and match the head §1 returned for that PR. A different SHA, a PR missing from the screening output, or no `dispatch.txt` are all stale: stop it, reap it, report it as abnormal (stale)
+- let the launcher mint a reviewer's identity when it accepts one from the caller, and never trust a dispatch that has not been checked for two reviewers sharing one state location or for a reviewer still carrying the launching UI's pane variables
 - report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
 - dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session, whatever head it was started for — leave it running and report *In flight*
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
