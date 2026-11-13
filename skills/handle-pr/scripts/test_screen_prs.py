@@ -118,33 +118,53 @@ def check(name, pr_data, reviews, expect_p1, expect_p2, expect_reason=None,
     results.append(ok)
 
 
-# --- Phase 1 triggers: never-reviewed, or a comment after my last review ------
+# --- Phase 1 triggers: never-reviewed, or the author speaking after my review -
 check("p1 never-reviewed (requested)",
       pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
       expect_changeset="mb1..h1")
 # A never-reviewed PR has no review of mine to bound the conversation, so every
-# thing another participant said is still pending for this reviewer: the review
-# and the issue comment both come back.
-check("p1 never-reviewed still returns other people's comments",
+# thing the author said is still pending for this reviewer. Another reviewer's
+# review is not the author speaking and does not arrive.
+check("p1 never-reviewed still returns the author's comments",
       pr(requested_reviewers=[{"login": ME}]), [review("other", "COMMENTED")],
-      True, False, "never-reviewed", expect_changeset="mb1..h1", expect_comments=2,
+      True, False, "never-reviewed", expect_changeset="mb1..h1", expect_comments=1,
       issue_comments=[comment("author", "2026-02-01T00:00:00Z", "please also handle X")])
 check("p1 never-reviewed excludes my own comments",
       pr(requested_reviewers=[{"login": ME}]), [],
       True, False, "never-reviewed", expect_comments=0,
       issue_comments=[comment(ME, "2026-02-01T00:00:00Z", "my note")])
-check("p1 comment after my review (no @mention needed)",
+check("p1 author comment after my review",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], True, False,
-      "comments-since-my-review",
+      "author-replied-since-my-review",
       issue_comments=[comment("author", "2026-02-01T00:00:00Z", "any note")])
-check("p1 inline comment after my review",
+check("p1 author inline comment after my review",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED")], True, True,
-      "comments-since-my-review",
-      inline_comments=[comment("other", "2026-02-01T00:00:00Z")])
-check("p1 other human review after mine",
+      "author-replied-since-my-review",
+      inline_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("p1 author review after mine",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED"), review("author", "COMMENTED", at="2026-02-01T00:00:00Z")],
+      True, False, "author-replied-since-my-review")
+# Only the author can act on my finding, so another reviewer, a maintainer or a
+# bot talking leaves the PR exactly as reviewable as it was: no re-review.
+check("p1 another reviewer's comment alone does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False, False,
+      issue_comments=[comment("other", "2026-02-01T00:00:00Z", "LGTM")])
+check("p1 another human review after mine does not re-trigger",
       pr(requested_reviewers=[{"login": ME}]),
       [review(ME, "COMMENTED"), review("other", "CHANGES_REQUESTED", at="2026-02-01T00:00:00Z")],
-      True, False, "comments-since-my-review")
+      False, False)
+check("p1 bot comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False, False,
+      issue_comments=[comment("coderabbitai[bot]", "2026-02-01T00:00:00Z", "walkthrough")])
+check("p1 maintainer comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")], False, False,
+      issue_comments=[comment("maintainer", "2026-02-01T00:00:00Z", "looks fine to me")])
+check("p1 mixed: author reply among others re-triggers on the author only",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, False, "author-replied-since-my-review", expect_comments=1,
+      issue_comments=[comment("other", "2026-02-01T00:00:00Z", "LGTM"),
+                      comment("author", "2026-02-02T00:00:00Z", "scoped to follow-up")])
 check("p1 comment before my review -> skip",
       pr(requested_reviewers=[{"login": ME}]),
       [review(ME, "COMMENTED", at="2026-03-01T00:00:00Z")], False, False,
@@ -159,15 +179,17 @@ check("p1 head moved, nobody spoke -> re-review the delta",
 check("p1 changeset falls back to base..head when no merge base",
       pr(requested_reviewers=[{"login": ME}]), [], True, False, "never-reviewed",
       expect_changeset="b1..h1", merge_base=None)
-check("p1 comment after my review carries the delta too",
+check("p1 author reply after my review carries the delta too",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED", sha="prev")],
-      True, False, "comments-since-my-review",
+      True, False, "author-replied-since-my-review",
       expect_changeset="prev..h1",
       issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
-check("p1 head moved + comment -> comment reason wins (comments lead the delta)",
+check("p1 head moved + author reply -> reply reason wins (replies lead the delta)",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
-      True, False, "comments-since-my-review",
+      True, False, "author-replied-since-my-review",
       issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+# The author's own review count as the author speaking; a non-author review does
+# not, so an unchanged head with only outside voices stays out of the round.
 check("p1 head unchanged, nobody spoke -> skip",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")], False, False)
 

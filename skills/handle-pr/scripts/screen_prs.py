@@ -8,8 +8,10 @@ Selection algorithm (computed, not judged):
   (Phase 2 additionally drops a candidate with a pending check)
   Phase 1 (review) keeps a candidate when either
       - I have never left a review on it, or
-      - someone else commented after my last review. The raw comments are
-        returned verbatim; whether they are an objection or a question is left
+      - the PR author spoke after my last review. Only the author's own words
+        count: another reviewer, a maintainer or a bot talking asks the author
+        to do nothing, so it is not a reason to re-review. The raw comments are
+        returned verbatim; whether the author's reply settles my finding is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
       - its title is not a work in progress (no "WIP" word: a WIP PR is never
@@ -325,11 +327,16 @@ def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
 
 
 def comments_since(
-    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict]
+    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict],
+    only_author: str | None = None,
 ) -> list[dict]:
     """Everything anyone else said after my last review — issue comments, inline
     review comments, and other humans' reviews. Returned raw; the LLM judges
-    whether any of it is an objection or a question."""
+    whether any of it is an objection or a question.
+
+    `only_author` restricts the result to that login. Phase 1 passes the PR
+    author because only the author can act on a review finding: a maintainer or
+    bot talking leaves the PR exactly as reviewable as it was."""
     events: list[dict] = []
     for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
         if (comment.get("created_at") or "") > my_last_at:
@@ -369,6 +376,8 @@ def comments_since(
             )
 
     events = [e for e in events if e["author"] != me]
+    if only_author is not None:
+        events = [e for e in events if e["author"] == only_author]
     events.sort(key=lambda e: e["at"])
     for event in events[:MAX_COMMENTS]:
         if len(event["body"]) > MAX_BODY_CHARS:
@@ -464,11 +473,14 @@ def phase1_entry(
         review_range, range_from = changeset(
             pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], None
         )
-        # No review of mine bounds the conversation, so every comment from
-        # another participant is still unanswered for this reviewer. Returned
-        # raw for the same reason as below: classifying them is the reviewer's
-        # job, not the script's.
-        others = comments_since(repo, pr.get("number"), me, "", reviews)
+        # No review of mine bounds the conversation, so every comment from the
+        # author is still unanswered for this reviewer. Returned raw for the
+        # same reason as below: classifying them is the reviewer's job, not the
+        # script's. Other participants are excluded — they do not speak for the
+        # author's intent to change the code.
+        others = comments_since(
+            repo, pr.get("number"), me, "", reviews, only_author=entry["author"]
+        )
         return {
             **entry,
             "reason": "never-reviewed",
@@ -486,11 +498,13 @@ def phase1_entry(
     review_range, range_from = changeset(
         pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], last_sha
     )
-    others = comments_since(repo, pr.get("number"), me, my_last_at, reviews)
+    others = comments_since(
+        repo, pr.get("number"), me, my_last_at, reviews, only_author=entry["author"]
+    )
     if others:
         return {
             **entry,
-            "reason": "comments-since-my-review",
+            "reason": "author-replied-since-my-review",
             "last_reviewed_sha": last_sha,
             "last_reviewed_at": my_last_at,
             "last_review_state": last.get("state"),
@@ -573,7 +587,7 @@ def render_text(result: dict) -> str:
         )
         if phase == "1":
             extra = {
-                "comments-since-my-review": f"  new comments {len(item['unreviewed_comments'])}",
+                "author-replied-since-my-review": f"  author replies {len(item['unreviewed_comments'])}",
                 "head-moved-since-my-review": f"  head moved since {str(item['last_reviewed_sha'])[:9]}",
                 "never-reviewed": "  (never reviewed)",
             }[item["reason"]]
