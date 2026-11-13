@@ -96,7 +96,8 @@ A running session is stopped here unless it proves it holds the screened head �
 
 After the adopt/dispatch decision, for a PR you are about to dispatch, re-read it and its worktree:
 
-- `gh api repos/<repo>/pulls/<n>/reviews` — if my latest review already sits on this head SHA, another round or session finished it; do not dispatch, remove the stale worktree, and drop the PR from this round.
+- `gh api repos/<repo>/pulls/<n>/reviews` — a review of mine on this head SHA is **not** by itself proof that the PR is done. It only proves some round looked at this commit. §1 emitted the PR because it found something still unanswered, so drop it here only when both hold: my latest review sits on this head SHA **and** it came after every `unreviewed_comments` entry. Then another round already answered them all; do not dispatch, remove the stale worktree, and drop the PR from this round.
+- When `unreviewed_comments` is non-empty and any entry is later than my latest review on that head, dispatch. Do not decide here whether the comment is an objection, a question or a settled reply — that judgement is the reviewer's, which is why §1 hands the comments over raw. A PR skipped on "my review is on this head" while a comment outlives that review stays in `REQUEST_CHANGES` forever, and no later round will pick it up.
 - `$HOME/pr-review/<key>/pr` may survive from an earlier or concurrent run. Reuse it only when `git -C … rev-parse HEAD` equals the head SHA and `git status --porcelain` is empty; otherwise `worktree remove --force` first, because `worktree add` fails on an existing path.
 - Every reviewer owns its own `<key>` directory, so the worktree of another PR or another repository cannot be pruned by this round, and a missing `<key>/pr` means only that this reviewer's tree is gone. Still confirm with `git worktree list` before concluding anything about the round.
 
@@ -330,4 +331,5 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - encode a specific CLI, agent API, or tool name into this skill: the requirement is a detached, named, listable session, and each harness satisfies it its own way
 - describe the changeset to the reviewer: no diff stat, no file list, no line counts, no inlined diff, no characterization of size or risk
 - surface an ineligible PR anywhere in the output
+- drop a PR from the round because "my review is already on this head" while an `unreviewed_comments` entry is newer than that review — the review proves a commit was read, never that the comment was answered
 - screen Phase 2 at round start, in the same call as Phase 1, or more than once per round
