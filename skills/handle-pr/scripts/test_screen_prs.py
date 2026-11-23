@@ -242,6 +242,49 @@ check("p2 wip title is case-insensitive",
 check("p2 title with wip inside a word is not WIP",
       pr(title="swipe gesture support"), [review(ME, "APPROVED")], False, True)
 
+# --- Stacked PRs: refused on the body, never merged --------------------------
+# A PR declaring a stack carries its parent's diff. Phase 1 emits it so the
+# reviewer can publish the refusal, and Phase 2 never treats it as merge-ready
+# even when it is approved with green checks.
+check("p1 stacked-on is emitted as a block",
+      pr(requested_reviewers=[{"login": ME}],
+         body="**Stacked on #20856.** The diff includes the search tools."),
+      [], True, False, "stacked-on-pr", expect_changeset="mb1..h1")
+check("p2 stacked-on is never a merge reminder",
+      pr(body="Stacked on #20856. Until that merges, this diff includes it."),
+      [review(ME, "APPROVED")], True, False, "stacked-on-pr")
+check("p1 stacked on the line before the summary is detected",
+      pr(requested_reviewers=[{"login": ME}],
+         body="Stacked on #1.\n\n### Summary\n\nAdds the tool."),
+      [], True, False, "stacked-on-pr")
+check("p1 stacked at the end of a sentence is detected",
+      pr(requested_reviewers=[{"login": ME}],
+         body="This work is stacked on #12 and needs it first."),
+      [], True, False, "stacked-on-pr")
+check("p1 stacked on top of is detected",
+      pr(requested_reviewers=[{"login": ME}], body="stacked on top of #7"),
+      [], True, False, "stacked-on-pr")
+# Once a block of mine sits on this head nothing is left to say; only a new head
+# retries. An APPROVED review on the head does not settle it — correcting that
+# approval is exactly what this rule exists for.
+check("p1 stacked-on already blocked on this head -> skip",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "CHANGES_REQUESTED")], False, False)
+check("p1 stacked-on approved on this head is still blocked",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "APPROVED")], True, False, "stacked-on-pr")
+check("p1 stacked-on with a moved head -> block again",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "CHANGES_REQUESTED", sha="old")], True, False, "stacked-on-pr")
+# A comment about a stack describes history, not this PR's shape: never a gate.
+check("stacked mentioned in a comment does not block",
+      pr(requested_reviewers=[{"login": ME}], body="Adds the tool."),
+      [], True, False, "never-reviewed",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "this was stacked on #20856")])
+check("stack in the title alone does not block",
+      pr(title="feat: add tool (stacked on #20856)", body="Adds the tool."),
+      [review(ME, "APPROVED")], False, True)
+
 # --- Skips / CI gates --------------------------------------------------------
 check("skip draft", pr(draft=True), [review(ME, "APPROVED")], False, False)
 check("skip conflict", pr(mergeable=False, mergeable_state="dirty"), [], False, False)

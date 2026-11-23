@@ -16,6 +16,11 @@ Selection algorithm (computed, not judged):
   Phase 2 (merge-ready) keeps a candidate when
       - its title is not a work in progress (no "WIP" word: a WIP PR is never
         a merge reminder, whatever its approval state), and
+      - its body does not declare it stacked on another PR (`stacked_on` set):
+        a stacked PR carries its parent's diff, so merging it lands two PRs at
+        once. Phase 1 still emits it -- the reviewer blocks it outright, which
+        is how the stack gets refused. The flag is computed here from the body
+        so the verdict never depends on how the diff happens to look, and
       - label `ci`, my latest state-changing review is APPROVED on the current head, and every
         check is completed with none failed or pending. Readiness is taken from
         the approval marker alone; review bodies and other people's review states
@@ -71,6 +76,15 @@ DEFAULT_IGNORE_CHECK = r"(?i)coderabbit"
 # title says the author has not finished. Matched as a word so titles that merely
 # contain the letters (e.g. "swipe") are not swept in.
 WIP_TITLE = re.compile(r"(?i)\bwip\b")
+
+# A PR that declares itself stacked on another PR carries that PR's diff. It is
+# never merge-ready (merging it lands two PRs at once) and it is not reviewed as
+# code: the declared dependency is a structural refusal, decided by the PR body
+# so the verdict does not depend on how the diff looks. Matched on the body only
+# -- a comment saying "stacked on #n" describes history, not this PR's shape.
+STACKED_ON = re.compile(
+    r"(?i)\bstacked\s+(?:on\s+top\s+of|atop|on|above)\s*:?\s*#(\d+)"
+)
 
 MAX_COMMENTS = 40
 MAX_BODY_CHARS = 2000
@@ -395,6 +409,8 @@ def fetch_pr(repo: str, number: int) -> dict:
 
 
 def base_entry(pr: dict) -> dict:
+    body = pr.get("body") or ""
+    stacked = STACKED_ON.search(body)
     return {
         "number": pr.get("number"),
         "title": pr.get("title") or "",
@@ -404,6 +420,7 @@ def base_entry(pr: dict) -> dict:
         "base_ref": ((pr.get("base") or {}).get("ref")) or "",
         "base_sha": ((pr.get("base") or {}).get("sha")) or "",
         "labels": [label.get("name") for label in pr.get("labels") or [] if label.get("name")],
+        "stacked_on": int(stacked.group(1)) if stacked else None,
     }
 
 
@@ -465,6 +482,40 @@ def phase1_entry(
     reason = gate_reason(checks, "1")
     if reason:
         return None, reason
+
+    # A declared stack is refused before the diff is read: the verdict follows
+    # from the PR body, so it cannot depend on how good the stacked code looks.
+    # Emitted like any other Phase 1 PR -- the reviewer's job is to publish the
+    # block, not to judge the code. Only a block of mine already on this head
+    # settles it; an earlier APPROVED review does not (that is the state this
+    # rule exists to correct), and a new head asks for it again.
+    if entry.get("stacked_on"):
+        blocked = any(
+            r.get("commit_id") == entry["head_sha"]
+            and r.get("state") == "CHANGES_REQUESTED"
+            for r in mine
+        )
+        if blocked:
+            return None, "stacked on #%d, already blocked on this head" % entry["stacked_on"]
+        review_range, range_from = changeset(
+            pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], None
+        )
+        return {
+            **entry,
+            "reason": "stacked-on-pr",
+            "verdict": "REQUEST_CHANGES",
+            "verdict_reason": (
+                f"PR declares itself stacked on #{entry['stacked_on']}. Stacked PRs are "
+                "not accepted: split the work so this PR targets the base branch with a "
+                "diff that stands on its own, and land the dependency first."
+            ),
+            "last_reviewed_sha": None,
+            "last_reviewed_at": None,
+            "changeset": review_range,
+            "changeset_from": range_from,
+            "unreviewed_comments": [],
+            "checks": checks,
+        }, ""
 
     # I have never reviewed it: the candidate set means I am a requested reviewer.
     if not mine:
@@ -540,6 +591,8 @@ def phase2_entry(
     """
     if WIP_TITLE.search(entry["title"]):
         return None, "WIP in title"
+    if entry.get("stacked_on"):
+        return None, f"stacked on #{entry['stacked_on']}"
     if "ci" not in entry["labels"]:
         return None, "missing ci label"
     if not mine:
