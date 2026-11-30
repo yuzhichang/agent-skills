@@ -40,6 +40,25 @@ function changes(repo, base, target) {
   return result;
 }
 
+function auditScope({ up, base, target, mode = 'incremental' }) {
+  if (!up || !target) throw Error('需要 --up 和 --target');
+  const sha = commit(up, target);
+  if (mode === 'full') {
+    if (base !== undefined) throw Error('整库模式只取 TARGET，请移除 --base');
+    const tree = git(up, 'ls-tree', '-r', '-z', '--full-tree', '--name-only', sha);
+    const paths = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(tree).split('\0');
+    paths.pop(); // ls-tree -z terminates each path, including the last one.
+    const rows = paths.map(file => {
+      if (/[\r\n]/.test(file)) throw Error('路径含换行，无法生成单行 CSV');
+      return ['全库', file, ''];
+    });
+    return { target: sha, rows };
+  }
+  if (mode !== 'incremental' || !base) throw Error('请选择 --base BASE 或 --mode full');
+  const baseSha = commit(up, base);
+  return { base: baseSha, target: sha, rows: changes(up, baseSha, sha) };
+}
+
 // The import format allows quoted commas and doubled quotes, one record per line.
 function readTable(file, header, historical = false) {
   const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file));
@@ -105,4 +124,4 @@ function coverage(file) {
   }
   return rows;
 }
-module.exports = { run, git, commit, changes, readTable, csv, coordinates, coverage, changedHeader, ledgerHeader, idPattern };
+module.exports = { run, git, commit, changes, auditScope, readTable, csv, coordinates, coverage, changedHeader, ledgerHeader, idPattern };

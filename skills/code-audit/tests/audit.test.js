@@ -34,6 +34,8 @@ before(() => {
   git('config', 'user.email', 'audit@example.invalid'); git('config', 'commit.gpgsign', 'false');
   fs.writeFileSync(repoFile('旧 名.code'), 'one\ntwo\nthree');
   fs.writeFileSync(repoFile('gone'), 'old\n');
+  fs.mkdirSync(repoFile('src/lib'), { recursive: true });
+  fs.writeFileSync(repoFile('src/lib/unchanged'), 'constant\n');
   git('add', '.'); git('commit', '-qm', 'base'); base = git('rev-parse', 'HEAD');
   fs.mkdirSync(repoFile('子目录')); git('mv', '旧 名.code', renamed); git('rm', 'gone');
   fs.writeFileSync(repoFile('Dockerfile'), 'first\nlast\n');
@@ -63,6 +65,40 @@ test('invalid scope inputs fail before writing into the reviewed repository', ()
   cli('scope', [...range(), '--work', 'missing-ledger', '--ledger', 'absent.csv'], false);
   assert.ok(!fs.existsSync(repoFile('bad-output')));
   assert.ok(!fs.existsSync(file('missing-ledger')));
+});
+
+test('whole-tree scope partitions every tracked path once and verifies coverage against TARGET', () => {
+  const args = ['--up', repoFile('src'), '--target', target, '--mode', 'full'];
+  cli('scope', [...args, '--work', 'full']);
+  const rows = readTable(file('full/files.csv'), changedHeader);
+  assert.deepEqual(rows.map(r => r.文件).sort(), ['Dockerfile', renamed, 'src/lib/unchanged'].sort());
+  assert.ok(rows.every(r => r.类型 === '全库' && !r.旧路径));
+  const shards = fs.readFileSync(file('full/shards.txt'), 'utf8').trimEnd().split('\n\n');
+  assert.deepEqual(shards.map(s => s.split('\n')[0].replace(/^## S\d+ /, '')).sort(), ['.', 'src/lib', '子目录'].sort());
+  assert.deepEqual(shards.flatMap(s => s.split('\n').slice(1)).sort(), rows.map(r => `- [全库] ${r.文件}`).sort());
+  const covered = rows.map(r => [r.文件, r.类型, '已审·无发现', '', '已核查']);
+  const verify = (entries, ok) => {
+    write('full-coverage.csv', csv([coverageHeader, ...entries]));
+    cli('coverage-gate', [...args, '--coverage', 'full-coverage.csv'], ok);
+  };
+  verify(covered, true); verify(covered.slice(1), false); verify([...covered, covered[0]], false);
+  verify([...covered, ['gone', '扩散', '已审·无发现', '', '记错了提交']], false);
+  cli('scope', [...args, '--base', base, '--work', 'ambiguous'], false);
+});
+
+test('a flat whole-tree audit creates parallel shards and an empty tree has no assignments', () => {
+  const flat = file('flat');
+  fs.mkdirSync(flat);
+  const cmd = (...args) => execFileSync('git', ['-C', flat, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args]);
+  cmd('init', '-q'); cmd('commit', '-qm', 'empty', '--allow-empty');
+  const args = ['--up', flat, '--target', 'HEAD', '--mode', 'full'];
+  cli('scope', [...args, '--work', 'empty-tree']);
+  assert.deepEqual(readTable(file('empty-tree/files.csv'), changedHeader), []);
+  assert.equal(fs.readFileSync(file('empty-tree/shards.txt'), 'utf8').trim(), '');
+  write('flat/a', 'one'); write('flat/b', 'two'); cmd('add', '.'); cmd('commit', '-qm', 'two files');
+  cli('scope', [...args, '--work', 'flat-tree']);
+  const shards = fs.readFileSync(file('flat-tree/shards.txt'), 'utf8');
+  assert.deepEqual(shards.trimEnd().split('\n\n'), ['## S1 .\n- [全库] a', '## S2 .\n- [全库] b']);
 });
 
 test('coverage verifies conclusions, paths, types and renamed or expanded files', () => {
