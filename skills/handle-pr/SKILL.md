@@ -47,7 +47,7 @@ An empty Phase 1 result is valid: skip §2–§3 and go straight to §4. `--debu
 
 ## 2. Dispatch one reviewer per Phase 1 PR — then let go
 
-One reviewer per PR, at most **five** running at once, counting adopted sessions. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
+One reviewer per PR, at most **10** running at once, counting adopted sessions. Never review serially while a slot is free, and only touch a PR yourself after its reviewer is confirmed dead (§3).
 
 Dispatch every reviewer as a **detached background session**: a separate OS process, not a subagent that shares this conversation's lifetime. The session name is derived, not chosen — `pr-review-<key>`, where `<key>` is `<repo-slug>-<n>` (see *Adopt or dispatch* below) — so the next round can find it and adopt it instead of starting a rival reviewer.
 
