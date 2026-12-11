@@ -33,10 +33,10 @@ What this `--phase 1` run does:
 - Builds a candidate set from `gh pr list --search` over two server-side filters — `review-requested:<user>` UNION `reviewed-by:<user>` — deduplicated by number. That set is an index only: a confirmed draft or conflict in the list row is dropped cheaply, and every other candidate is re-read from REST (`state`, `merged_at`, `draft`, `mergeable`, head SHA, reviews, checks, comments) before it can be emitted, so a stale list hit never leaks out.
 - Returns each open, non-draft, conflict-free PR with no failing check where either
   - I have never left a review on it (so I am only a requested reviewer), or
-  - **the PR author** commented or reviewed after my last review. The author is the only participant whose words change what is left to do: a maintainer, another reviewer or a bot talking asks the author for nothing, so it never re-opens a PR I already reviewed. Those author comments are returned **raw** in `unreviewed_comments`; whether the reply settles my finding is the LLM's call, made during review — the script never classifies them.
-  - the head moved past the commit I last reviewed, even when nobody spoke. Reason `head-moved-since-my-review`, with `last_reviewed_sha` set, so the review covers only that delta. An author reply since my review outranks it: that case is emitted as `author-replied-since-my-review` and carries both the comments and the delta.
+  - **the PR author** commented or reviewed after my last review. The script uses author replies as a re-screening trigger and returns them in `unreviewed_comments`. The reviewer reads the full discussion independently under the contract below, including substantive maintainer feedback.
+  - the head moved past the commit I last reviewed, even when nobody spoke. Reason `head-moved-since-my-review`, with `last_reviewed_sha` set. The delta defines the new code to review. Every follow-up also verifies unresolved findings from the full review history. An author reply since my review takes precedence. That case is emitted as `author-replied-since-my-review` and carries both the comments and the delta.
 - Emits a PR whose **body** declares it stacked on another PR (`Stacked on #n`, `stacked on top of #n`, …) as `reason: "stacked-on-pr"`, whatever its diff looks like, with `verdict: "REQUEST_CHANGES"` and the `verdict_reason` to post. Stacked PRs are forbidden here: the diff carries the parent's work, so merging it lands two PRs at once. The verdict is computed from the body, not from the code — the reviewer publishes the block and does not review the diff. It is skipped once a `CHANGES_REQUESTED` of mine sits on the current head, since the refusal is already posted and only a new head asks for it again — an earlier `APPROVED` on the same head does not settle it, because overturning that approval is exactly what this rule is for. A stack mentioned in a comment or title is not a declaration and does not trigger this.
-- Emits the review range as `changeset: "<from>..<to>"` plus `changeset_from`, on every Phase 1 entry. `<from>` is merge-base(base, head) when I never reviewed the PR and my last reviewed SHA otherwise; `changeset_from` says which (`merge-base`, `previous-review`, or `base` when the merge base could not be resolved). This is the only scope the reviewer gets — the orchestrator relays it verbatim and adds nothing.
+- Emits the review range as `changeset: "<from>..<to>"` plus `changeset_from` on every Phase 1 entry. `<from>` is merge-base(base, head) when I never reviewed the PR and my last reviewed SHA otherwise. `changeset_from` records the choice (`merge-base`, `previous-review`, or `base` when the merge base could not be resolved). The reviewer uses this range for changed code and the target branch and callers for evidence.
 - Includes `unreviewed_comments` on every entry, including `never-reviewed`: with no review of mine to bound the thread, every author comment is still pending. It is empty when the author never spoke.
 - Treats the latest run per `(app, name)` on the head as the gate: a failure a newer run of the same workflow superseded is not counted, a re-run that failed again is. A failed check always blocks. A pending check does not block Phase 1 — the reviewer reads the diff, which a run in flight cannot change — so a PR whose checks are still running is reviewed now; Phase 2 still requires every check completed. Checks matching `--ignore-check` (default `(?i)coderabbit`) are not CI gates.
 - Re-polles `mergeable` when it is unknown; a PR whose conflict status never resolves is skipped, because "conflict-free" cannot be confirmed.
@@ -157,7 +157,7 @@ Run the launcher from the repository directory, not from the home directory. Rec
 
 After dispatch, verify both properties rather than assuming them, reading each running reviewer's own process environment: no two reviewers may resolve to the same state location, and none may still carry a `<ui-prefixes>` variable. A listing that shows distinct names proves nothing, because sessions sharing one state record still list separately, and a reviewer that kept the pane variables looks perfectly healthy until its hooks repaint a pane somewhere else.
 
-Also confirm the new reviewer is actually moving: a reviewer whose latest activity is still its creation time several minutes in is stalled, not busy. `starting…` for the whole of a round is the signature of an identity collision or of `npm exec` waiting on an MCP stdio handshake, and both look identical from the session listing alone. Check the process tree for a child that should not be there (`pgrep -P <pid>` for an `npm exec` or `node .../context7-mcp`), stop the reviewer, and report it under *Abnormal*.
+If a reviewer shows `starting…`, check for a shared session identity and inspect its process tree for a blocked MCP or package-runner child (`pgrep -P <pid>` for an `npm exec` or `node .../context7-mcp`). Stop the reviewer and report it under *Abnormal* when these checks confirm a launch fault.
 
 `dispatch.txt` holds the head SHA this session was started for. It is what distinguishes "a reviewer is already working on exactly this head" (adopt) from "a reviewer is working on a commit that has since been superseded" (stop and re-dispatch), so write it in the same breath as the dispatch — a running session with no record is an unknown head and is stopped, not adopted.
 
@@ -165,9 +165,9 @@ If you do not already know the launcher, consult this harness's own documentatio
 
 The prompt's last instruction is the reviewer's return channel: write the single status line to `$HOME/pr-review/<key>/status.txt` before it exits. The prompt must spell out `<key>` literally — the reviewer has no other way to derive it. The orchestrator reads that file; it never scrapes session logs, which are not a reliable record of a detached process.
 
-Give each reviewer only what the screening JSON supplies, copied verbatim: worktree path, repo, PR number, head SHA, `changeset`, `changeset_from`, `unreviewed_comments` when it is non-empty, and the Reviewer contract below pasted verbatim into its prompt.
+Give each reviewer the worktree path and the screened repo, PR number, head SHA, `changeset`, `changeset_from`, `last_reviewed_at`, and `unreviewed_comments` when present. Copy the Reviewer contract below verbatim into its prompt.
 
-The changeset is the whole scope, and the script computes it: `<from>..<to>`, where `<from>` is merge-base(base, head) for a never-reviewed PR and my last reviewed SHA otherwise. Relay that string and nothing else about the range.
+Relay the computed changeset verbatim. It determines which changed code gets reviewed.
 
 Never characterize the change yourself. Do not measure the diff, do not summarize it, do not list changed files or per-file line counts, do not say whether it is large or small, do not name the files you think matter, and never inline diff content. Any of those is the orchestrator inventing scope the script did not emit, and the reviewer then reviews the orchestrator's guess instead of the PR. The reviewer runs `git diff <changeset>` in its own worktree and sizes its own read.
 
@@ -178,8 +178,13 @@ publish, clean up — and no external principles file exists. Supplement, never 
 language-specific system rules found in the repo (e.g. `AGENTS.md`).
 
 **Scope**
-- The changeset in your prompt is your entire scope. Read it with `git -C <worktree> diff <changeset>`; never widen it to `baseRefOid..head`, and never add a file or a hunk the changeset does not contain.
-- Size your own read from that diff. When it is large, prioritize production hunks and skip test-file internals; add a changed-file list only if you need one.
+- Read the assigned changeset with `git -C <worktree> diff <changeset>` to identify the new code to review. Read callers, tests, and unchanged code when they provide evidence for the change or a previous finding. Account for all substantive changes before approval.
+
+**Every follow-up review**
+
+- Read the full PR discussion with paginated `gh api` calls to `repos/<repo>/issues/<n>/comments`, `repos/<repo>/pulls/<n>/reviews`, and `repos/<repo>/pulls/<n>/comments`. Include every review round when identifying earlier findings and evidence requests.
+- Verify each substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence, including when the latest review omits the item, the relevant code falls outside the changeset, or the author has not replied. Apply this check to head-only updates and author replies on an unchanged head.
+- A maintainer-approved scope change can settle a finding. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
 
 **Minimal change** — the best code is the code never written.
 
@@ -194,28 +199,21 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 - Follow open-code-review-delegate skill instrictions.
 - Static analysis only: no build, test, lint, format, benchmark, service, or ad-hoc probe. Report unresolved evidence as uncertainty.
 - If the assigned PR metadata does not match what the worktree shows, publish the verdict `metadata-stale` as a comment instead of refreshing PR metadata yourself.
-- Do not use MCP tools, and never launch one yourself. This is a hard ban, not a cost hint: an MCP server cold-starts for tens of seconds, and `npm exec @upstash/context7-mcp` or any other package runner started as a tool call does not merely run slowly — it blocks on a stdio handshake that never completes, so the whole reviewer stalls until it is killed and publishes nothing. Read repository files only. If a task looks like it needs a documentation lookup, answer from the worktree or report the uncertainty instead.
+- Use repository files and read-only GitHub evidence for the review. Do not invoke MCP tools, MCP servers, or package runners.
 - Use only the tools your prompt names. Never invoke a tool whose name you are guessing at: a rejected call costs a full turn and returns nothing. If a tool you need is not named, do the work with the ones that are.
-
-**Budget**
-- 6 minutes and one agent per PR, posting included. Order: changed hunks, call chain, prior findings, unresolved threads. Stop once the verdict is sound.
-- Hard stop at 8 minutes of tool use: if the review is not done, publish the findings you have plus `incomplete: <what is left>`, then return. A partial published review beats silence.
-- Spend turns, not calls. Issue the reads you already know you need — the hunks, the helper bodies, the call-site greps, the PR and review API reads — together in a single turn when they are independent. A turn is expensive because every later turn re-reads the whole growing context before it can answer; a call is cheap. Reading a single file alone is correct when it is genuinely the only evidence needed, or when the next read depends on what this one returns — not when it is one of several reads you already know you need.
-- Confirm a prior fix with the smallest proving diff; never re-audit unchanged code.
-- When the screening reason is `author-replied-since-my-review`, read my own last review body first (`gh api repos/<repo>/pulls/<n>/reviews`), then judge each raw `unreviewed_comments` entry against it. An author reply that answers my `P0`/`P1` is work in exactly one way: decide whether it settles the finding. It settles when the code changed, or when the reply gives a reason the finding is out of this PR's scope — an informed scoping decision that defers the work elsewhere is enough, because the author owns that call. A reply that neither objects nor asks nor answers anything I raised is not work.
+- Batch independent reads for the PR discussion, diff hunks, helpers, and callers. Continue through the affected paths after finding a blocker and report all verified P0 and P1 findings together.
 
 **Findings**
 - **A declared stack is a blocker on its own.** When the screening entry carries `reason: "stacked-on-pr"`, do not review the diff: post `REQUEST_CHANGES` with the entry's `verdict_reason` (optionally naming the parent PR), approve nothing, and add no label. A PR that says `Stacked on #n` carries that PR's work, so merging it lands two PRs at once; the fix is always to split it and target the base branch. Do not weigh the code, and do not soften this into a comment or an approval with a note.
 - Report only `P0` (critical) and `P1` (major) findings. `P0` = data loss, a security hole, or broken core behavior; `P1` = a major correctness or contract violation with a user-visible effect. Never report `P2` (minor) or below: no style, naming, formatting, test naming, optional cleanups, or "would be nicer" notes.
 - Verify every finding's provenance against the base SHA before it reaches the review body: show `Introduced by PR: yes/no`, base evidence, head evidence, and the new dependency or defect that makes it in scope. Missing any of these means do not post it. Your own confidence is not evidence.
-- Do not repeat fixed findings; state a fix in one sentence. Write all PR comments in English.
-- A finding I already posted is not a new finding, and restating it is never the answer to a reply. Once the author or a maintainer has explicitly scoped it out — agreeing it is real, deferring it to a follow-up, and naming the reason — the finding is closed for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker.
-- The only blockers are an unresolved `P0` or `P1`. With none, write "No blocking findings." and stop.
+- In a follow-up review, link each rechecked finding to its original discussion and state the evidence of resolution, the verified problem that remains, the specific evidence still needed, or the agreed scope change or deferral. A one-sentence disposition is enough for a verified fix. Write all PR comments in English.
+- Use "No blocking findings." after completing the required evidence checks with no unresolved `P0` or `P1`.
 - Never post a `P0` or `P1` as `COMMENT`: a comment leaves the PR neither blocked nor approved, so the merge button stays green and the next Phase 2 screen sees no state change.
 
 **Publish — you own the review, the approval and the label**
 
-- Re-read `gh api repos/<repo>/pulls/<n>/reviews` immediately before posting. If my account already has a review on this head SHA, a concurrent round posted it: post nothing, remove the worktree, and return `already-published`.
+- Re-read the paginated reviews immediately before posting. Return `already-published` and remove the worktree only when a review from my account on this head came after `last_reviewed_at` and the pending author replies and answers the work selected at dispatch.
 - The review event follows from the findings, never from taste:
 
 ```bash
@@ -223,13 +221,13 @@ language-specific system rules found in the repo (e.g. `AGENTS.md`).
 gh api repos/<repo>/pulls/<n>/reviews -X POST \
   -f event=REQUEST_CHANGES -f body="$(cat review.md)"
 
-# nothing blocking: plain comment
+# completed clean review or pending evidence
 gh api repos/<repo>/pulls/<n>/reviews -X POST \
   -f event=COMMENT -f body="$(cat review.md)"
 ```
 
-- `COMMENT` is only for a review with nothing blocking.
-- A clean review is not an approval by itself. When nothing blocks, approve on the current head and add the `ci` label — an unresolved `P0` or `P1` blocks both:
+- Use `COMMENT` for a complete clean review or to request specific missing evidence when no blocker has been verified. For a pending-evidence comment, record `approve=no label=no incomplete=<missing evidence>`.
+- Approve on the current head and add `ci` only after a complete review has resolved all blockers and material evidence gaps:
 
 ```bash
 gh pr review <n> --repo <repo> --approve
@@ -276,7 +274,7 @@ Two situations are acted on:
 - **Exited** — classify by the summary file, whatever head it covered, and reap it.
 - **Running with a stale head** — stop it, reap it, and report it as a stale abnormal. Its review would target a commit the PR has moved past — or a PR this round no longer selects — so letting it finish produces a review nobody asked for. There is no summary to read yet; the stop is the reason it goes under *Abnormal*.
 
-The only running session left alone is one that *proves* it is current: `dispatch.txt` exists and its SHA equals the head §1 returned for that same PR. Everything else is stale — a different SHA, a PR missing from the screening output, or no `dispatch.txt` at all, which leaves the head unverifiable and therefore unprovable. Report that last case under *Abnormal* as stale (unverified) so it is distinguished from a proven mismatch. A reviewer at minute twelve is slow, not failed; a reviewer working on a request this round no longer makes, or on a head nobody can name, is neither.
+The only running session left alone is one that *proves* it is current: `dispatch.txt` exists and its SHA equals the head §1 returned for that same PR. Everything else is stale — a different SHA, a PR missing from the screening output, or no `dispatch.txt` at all, which leaves the head unverifiable and therefore unprovable. Report that last case under *Abnormal* as stale (unverified) so it is distinguished from a proven mismatch.
 
 §2 applies the same stop-and-replace to every stale session it meets while handling a Phase 1 PR. So a stale session that survives into §3 belongs to a PR this round did not dispatch — one that dropped out of Phase 1, or one another session started. §3 stops and reaps it, and dispatches nothing: a replacement is only ever created for a PR the screening JSON returned.
 
@@ -304,7 +302,7 @@ A stopped stale session must be gone from the listing before its worktree is rem
 
 ### Nothing to take over this round
 
-Because an exited reviewer is reaped immediately, no dead session survives into the next round, and no takeover machinery is needed: the next round finds no session and no directory, so *Adopt or dispatch* simply dispatches a fresh reviewer. Only when the same PR's sessions have ended without a summary in consecutive rounds — visible as repeated *Abnormal* entries for that PR — may the orchestrator take over itself: review, verify and publish (comment, approval, `ci` label, worktree removal) over the same `changeset`, stating in the posted review that it was done under a reduced scope. Never review in parallel with a reviewer that is still running.
+After reaping a failed reviewer, dispatch a fresh one when the PR qualifies. Only when the same PR's sessions have ended without a summary in consecutive rounds may the orchestrator take over, using the same `changeset` and Reviewer contract. Record any incomplete review and withhold approval under the same evidence rules. Wait for the previous reviewer to exit before taking over.
 
 ## 4. Merge reminders — screen Phase 2 once, here
 
@@ -346,7 +344,7 @@ Never list, name, or explain a skipped PR. No queue counts, no "not ready" notes
 - leave a running reviewer alive unless it proves it is current — `dispatch.txt` must exist and match the head §1 returned for that PR. A different SHA, a PR missing from the screening output, or no `dispatch.txt` are all stale: stop it, reap it, report it as abnormal (stale)
 - let the launcher mint a reviewer's identity when it accepts one from the caller, and never trust a dispatch that has not been checked for two reviewers sharing one state location or for a reviewer still carrying the launching UI's pane variables
 - launch a reviewer on an identity that a live process still holds — check `pgrep` for the identity and the job record's `pid` before every launch, because a run that reported failure can leave its process alive after its session record is already `done`
-- leave a reviewer at `starting…` for a whole round: check its process tree for an `npm exec` child, stop it, and report it under *Abnormal* rather than reading it as slow
+- leave a reviewer running after confirming a launch fault such as a shared identity or a blocked `npm exec` child
 - report a failed reviewer anywhere but *Abnormal*, or omit one to make the round look clean
 - dispatch a second reviewer for a PR that already has a running `pr-review-<key>` session, whatever head it was started for — leave it running and report *In flight*
 - key anything on a bare PR number: session names, state directories and worktrees all carry `<repo-slug>`, because numbers collide across repositories
