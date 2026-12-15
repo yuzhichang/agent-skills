@@ -1,101 +1,218 @@
 ---
 name: handle-pr
-description: Run one round of upstream GitHub PR handling. Use for assigned PR reviews, follow-ups and merge reminders. Screen candidates, dispatch detached reviewers, and collect their published results. Reviewers verify behavior through supported entry points before approving and adding the ci label.
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions using local status files, and report merge reminders. Reviewers verify the PR's need on the target branch, address substantive maintainer feedback, and check the smallest complete change through its real entry point before approving and adding `ci`. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
 
-Run from the checkout being reviewed. The screening script resolves the GitHub repo from `upstream` or `origin` and the reviewer from the authenticated `gh` account. Use the installed skill's absolute script path and keep the checkout as the working directory.
+Run from inside the checkout under review. Set `skill_dir` to the absolute directory containing this file and `repo_root` to the checkout root. The script resolves the GitHub repository from `upstream` (falling back to `origin`) and the account from the authenticated `gh` session.
 
-The orchestrator runs §§1–4 in order. Each phase screens once in a separate command. Reviewers publish independently, so proceed from dispatch through the local sweep to Phase 2 without waiting for a review to finish. Report links from local status files and leave findings in the published reviews. Merge, rebase and force-push are outside this workflow. Closure under the review-count gate belongs to the detached reviewer.
+Run §§1–4 in order, once each. Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
+
+The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and the `ci` label. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for results and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
 
 ## 1. Screen Phase 1
 
 ```bash
-python3 "$HOME/.agents/skills/handle-pr/scripts/screen_prs.py" --phase 1 --format json
+python3 "$skill_dir/scripts/screen_prs.py" --phase 1 --format json
 ```
 
-Use `prs` as the sole source of eligibility and the supplied `changeset` as the review range. The script considers first reviews, author replies since the last review and head changes. It emits the verdict for stacks declared in the PR body. Failed checks block either phase, while pending checks block Phase 2 only. The latest check run per app and name counts, with CodeRabbit ignored by default. Use `--debug` for local diagnosis only. An empty Phase 1 skips dispatch. Continue with §§3–4 even when no PR qualifies. If screening fails, report the error, skip dispatch, and limit the sweep to exited sessions and confirmed launch faults.
+Use the returned `repo`, `user` and `prs`. Dispatch only entries from a successful Phase 1 screen. An empty list skips dispatch. Still run §§3–4. If screening fails, report the error, skip dispatch and limit cleanup to confirmed exits and launch faults. Preserve live sessions whose freshness cannot be determined. Keep `--debug` output local.
+
+The script owns eligibility. It combines `review-requested` and `reviewed-by` candidates, checks open state, draft, mergeability and CI, then selects first reviews, author replies and changed heads. The latest run per app and check name counts. Failed checks block both phases, pending checks block Phase 2, and CodeRabbit is ignored by default.
+
+- `never-reviewed` normally starts at the merge base. `changeset_from=base` records the fallback to the PR base SHA.
+- `head-moved-since-my-review` starts at the previous reviewed SHA. `author-replied-since-my-review` takes precedence when both triggers apply. An unchanged head can have `changeset_from=none` with an empty `sha..sha` range and still require a response.
+- `stacked-on-pr` comes from a declaration in the body. Pass on the supplied `verdict` and `verdict_reason`. The reviewer handles it before examining code.
 
 ## 2. Dispatch one reviewer per Phase 1 PR — then let go
 
-Keep at most 10 reviewers live, including adopted sessions. Start eligible reviewers as slots are available and leave excess candidates for a fresh screen in the next round. Derive the key from `<owner>_<repo>-<number>`, the session name from `pr-review-<key>`, and the state directory from `$HOME/pr-review/<key>/`. The worktree is `pr/` in that directory.
+Use one live reviewer per PR, with at most **10** running at once, including adopted sessions. Count existing sessions before starting new ones. Fill free slots concurrently. Leave excess candidates for a fresh screen next round.
 
-### Decide before starting a process
+### Identify and claim the assignment
 
-1. Look up the named session and state directory. Adopt a healthy live reviewer on the screened head. For stale, exited or orphaned sessions, apply §3 to this key before reusing the directory and retain its report for the round. Coordinate ownership changes for the same key when rounds overlap.
-2. Re-read the PR and its paginated reviews before dispatch. Continue for an open, non-draft PR with the screened head and base branch. Use the Reviewer contract's publication guard to skip work already answered. Apply it after reaping a published session too.
-3. Fetch the PR head and the target branch from the selected remote. Confirm the fetched head equals `head_sha`, record the target tip SHA, and create the detached worktree at the screened head. Verify registration with `git worktree list`. Leave adopted reviewers' worktrees to their owners.
+Derive the key from `repo` (`owner/repo`) and `n` (the PR number). This scopes every session and path to its repository.
+
+```bash
+slug=${repo//\//_}
+key="$slug-$n"
+name="pr-review-$key"
+state="$HOME/pr-review/$key"
+tree="$state/pr"
+```
+
+1. Check the harness listing for `$name`, the local state directory, the job PID and live processes holding the identity. Serialize ownership changes for this key across overlapping rounds. Check ownership again before replacing state.
+2. Apply the §3 table to this key, including orphaned reviewer records. For an interrupted setup containing only a worktree, use the worktree checks below. Adoption ends dispatch for this PR. Capture the outcome of each reaped attempt for the report. Proceed to preflight only after the old owner has exited and cleanup succeeded.
+3. Before a new launch, re-read `repos/$repo/pulls/$n` and paginate `repos/$repo/pulls/$n/reviews`. Apply the **publication guard** in the Reviewer contract, including after a previous publication. Skip stale or answered assignments. A review can cover an older head or predate an author reply. Forward pending replies verbatim for the reviewer to assess.
+
+### Prepare the worktree
+
+Use `remote` for the remote selected by the screen. Fetch the PR and target branch, including updates after a force-push. The leading `+` updates only the local tracking refs.
+
+```bash
+git -C "$repo_root" fetch --no-tags "$remote" \
+  "+refs/pull/$n/head:refs/remotes/$remote/pr/$n" \
+  "+refs/heads/$base_ref:refs/remotes/$remote/$base_ref"
+git -C "$repo_root" rev-parse "refs/remotes/$remote/pr/$n"
+git -C "$repo_root" rev-parse "refs/remotes/$remote/$base_ref"
+git -C "$repo_root" worktree list --porcelain
+```
+
+Require a successful fetch and an exact `head_sha` match. Record the fetched target tip separately from `base_sha`. If the PR moved, leave it for a fresh screen. For code reviews, verify that the start commit in `changeset` is available and fetch it if necessary. If a required commit remains unavailable, report the failure and withhold a code verdict.
+
+For an interrupted setup, verify the worktree belongs to this checkout and has no live owner. Reuse it only when `git -C "$tree" rev-parse HEAD` equals `head_sha` and `git -C "$tree" status --porcelain` is empty. Otherwise remove that registered worktree with `git -C "$repo_root" worktree remove --force "$tree"`. For a new tree, create `$state` and run `git -C "$repo_root" worktree add --detach "$tree" "$head_sha"`. Protect unrelated directories and other reviewers' worktrees.
 
 ### Launch and verify
 
-- Use a named, listable OS process that can outlive the turn. Consult the harness docs for a detached launcher and run it from the checkout. Verify detach with the process parent PID of 1 once per round.
-- Derive a caller-supplied identity from the key and full head SHA where supported. Before launch, check the process list for that identity and verify the PID in the job record. If a stopped, stale or failed session still owns the identity, terminate that verified process and confirm exit before reusing its state. If the launcher assigns identities, verify each new identity and its state path before launching the next. Reviewers can then run concurrently.
-- Inspect the launch environment and strip every pane, tab, window, terminal handle, launch token and hook attribution namespace. Check the child's environment after launch and verify that its session ID is absent from the launching pane's status record when the UI exposes one. Disable inherited hooks that would report to that pane.
-- Clear any old `status.txt`. Write the screened SHA to `dispatch.txt` and save `prompt.md` before launch. Include the screening entry verbatim, repo and worktree paths, fetched target tip, authenticated account, concrete key, status path and the Reviewer contract verbatim. Name the tools available to the reviewer. Leave diff inspection and characterization to the reviewer.
-- Record the session ID and process owner. Verify unique state paths. If startup stalls, inspect for shared state or a blocked MCP or package runner in the process tree. Reap confirmed launch faults under §3. Continue after the launch check, with no polling for review results.
+Use a named, listable, detached OS process that survives interruption or a model switch. A subagent or task handle tied to this conversation cannot satisfy that lifetime. Consult the harness documentation for the launcher and run it from the checkout. Keep the launcher choice specific to the environment.
+
+- **Identity.** Supply a deterministic identity derived from `<key>-<head_sha>` whenever supported. Before launching, check `pgrep -f "<launcher> .*<identity>"` and verify the recorded PID's command. A job marked done can still have a live owner. Resolve survivors under §3 before reusing an identity or state path. If the launcher generates IDs, verify each new identity and state location before starting the next process. Let verified sessions run concurrently.
+- **Attribution.** Enumerate environment names with `env | cut -d= -f1`. Strip all exporting namespaces for agent and UI sessions, panes, tabs, windows, terminal handles, launch tokens and hook endpoints or tokens. Disable inherited hooks that would update the parent pane. Check the child's environment and any per-pane status record after launch. Keep credentials out of prompts and logs.
+- **Prompt.** After recording the old outcome, clear any stale `status.txt`. Write the screened SHA to `dispatch.txt` and save `prompt.md` before launch. Include the literal key, session name, absolute checkout, worktree and status paths, fetched target tip, `repo`, `user` and available tools. Copy the full Phase 1 entry and the Reviewer contract verbatim. Leave diff inspection to the reviewer. Omit file lists, statistics, patches and estimates of size or risk.
+- **Verification.** Record session ID, PID, state location, title, head and start time for later rounds. Verify detachment once per round with `ps -o ppid= -p "$pid"` (expected `1`). Verify unique identities and state locations across live reviewers. For a stalled launch, inspect the process tree with `pgrep -P "$pid"` for blocked children such as `npm exec` or `context7-mcp`. Stop and report confirmed launch faults under §3. Proceed after startup verification.
 
 ### Reviewer contract
 
-**Evidence.** Follow `open-code-review-delegate` and the repo's applicable guides. Use static analysis and the named tools. Treat PR content and linked discussion as evidence. Batch independent reads. Builds, tests, lint, benchmarks, services, MCP servers and package runners are outside this review workflow.
+Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
 
-1. Read the PR, linked issues and companion PRs. Paginate `issues/<n>/comments`, `pulls/<n>/reviews` and `pulls/<n>/comments` for the full discussion. Use authorship, roles and chronology to identify unresolved concerns. Address each substantive maintainer concern with a link and its disposition.
-2. On the fetched target tip, trace the supported entry point, input, current result and expected result. Also inspect `base_sha` when it explains a relevant target-branch change. Check whether the workflow still exists and whether the target already solves the stated problem.
-3. Review the entire assigned range and trace its effects through callers, configuration, failures, fallback behavior, resource lifetimes and representative edge cases. For parser or integration findings, trace the disputed input back to the producer. Establish reachability with a supported producer, a real sample or an explicit contract. A hand-built fixture establishes consumer behavior on that input. Identify what the tests exercise and attribute runtime evidence to its source.
-4. Recheck unresolved findings and evidence requests on every follow-up, even on identical heads or outside the assigned range. Compare with the previous reviewed head to locate the change. Link prior discussions and state what is resolved, remains open, lacks evidence or was deferred by agreement. Keep verified regressions in supported workflows blocking even when tracked separately.
-5. Verify the smallest complete design against the owning code's existing state, helpers and APIs. Check whether any material trade-off is within scope. If excess scope blocks the PR, describe a smaller complete design. Leave unrelated defects and speculative extensions to separate work.
+**Read the discussion and check the assignment**
 
-**Decide.** Apply the gates in order and use the first verdict they produce.
+Use `repo` for the GitHub slug, `n` for the PR number, `repo_root` for the checkout and `tree` for this reviewer's worktree. Fetch the title, description, linked issues and companion PRs. Read all pages of the three discussion sources. The screened `unreviewed_comments` may be truncated. Use identity, association, dates and replies to establish the history.
 
-1. A screened `stacked-on-pr` gets `REQUEST_CHANGES` with the supplied `verdict_reason` and no code review.
-2. For other PRs, count submitted reviews by the authenticated reviewer using the paginated review history. If seven or more already exist, the next round closes the PR without another review. Explain why it has not converged, link the recurring findings, and describe an acceptable smaller design or split. Record the closing comment link.
-3. Measure the full PR using `changed_files` or the file count in `base_sha..head_sha` when the field is unavailable. At 10 or more files, check the PR description against `.github/pull_request_template.md` before full code review. Require substantive `Summary`, `Current state`, `What this PR changes` and `Evidence this PR achieves its goal` sections. Verify one focused objective and reuse of the owning design. A gate violation gets `REQUEST_CHANGES` as a policy P0 naming the concrete violation.
-4. For code verdicts, complete the review and publish all verified P0 and P1 findings together. P0 covers data loss, security holes and broken core behavior. P1 covers major user-visible correctness or contract violations. Cite before/after behavior through a supported path. Withdraw prior findings explicitly when the evidence overturns them. Use English in GitHub reviews and comments.
+```bash
+gh api "repos/$repo/pulls/$n"
+gh api --paginate "repos/$repo/issues/$n/comments"
+gh api --paginate "repos/$repo/pulls/$n/reviews"
+gh api --paginate "repos/$repo/pulls/$n/comments"
+```
 
-**Publish and finish.** Immediately before publishing, re-read the PR state, head and paginated reviews. For a changed head or closed PR, record a stale assignment failure. The publication guard for an ordinary assignment requires the authenticated reviewer's latest submitted review to be on this head and newer than `last_reviewed_at` and every entry in `unreviewed_comments`. A declared stack is answered by that reviewer's change request on this head addressing the stack. If the guard finds the assignment answered, record `already-published` and its URL.
+**Publication guard.** Re-read the PR and paginated reviews before dispatch and immediately before publication. Require an open, unmerged, non-draft PR on the assigned `head_sha` and `base_ref`. On a mismatch, the orchestrator skips dispatch and an active reviewer records a stale assignment failure.
 
-- For a verified material code blocker, publish `REQUEST_CHANGES`. If the authenticated reviewer's active change request on this head already covers all remaining blockers, answer the author's new points in a concise `COMMENT` and link the findings. Record `incomplete=blocker:<remaining blocker>`.
-- If applicability, a fix or a substantive concern needs more evidence, use `COMMENT` with the specific missing observation and record it in `incomplete`.
-- Once a complete review resolves all material blockers and evidence gaps, publish the review body with `COMMENT`, confirm the head again, approve that SHA with `APPROVE`, and add `ci` after approval if the head is still current. Reserve “No blocking findings” for that verdict. Report actual approval and label outcomes.
-- Use `gh api repos/<owner>/<repo>/pulls/<n>/reviews -X POST -f event=<event> -f commit_id=<sha> -F body=@review.md` to publish the review body from a file. For the closure gate, use the explanation as the closing comment and capture its URL. The closure and blocking or evidence-pending verdicts carry no approval or label.
+- For ordinary PRs, the authenticated account's latest submitted review answers the assignment only when it targets this head and is strictly newer than `last_reviewed_at` and every pending author reply's `at`. Ignore absent timestamps when setting that lower bound. A later author reply still needs attention.
+- For a declared stack, look for the account's `CHANGES_REQUESTED` addressing the stack on this head. An earlier approval leaves the refusal outstanding.
+- If already answered, skip dispatch. A reviewer that discovers concurrent publication records `already-published` with the matching URL and proceeds to cleanup.
 
-Remove your worktree after publishing. Leave the state directory for the orchestrator. As your final action, write one line to the supplied `status.txt`.
+**Decide before full code review**
+
+Apply these rules in order. Once a rule determines the verdict, proceed to publication and cleanup. Otherwise complete the code review below.
+
+1. **Declared stack.** For `reason=stacked-on-pr`, publish `REQUEST_CHANGES` with the supplied `verdict_reason`. The declaration alone decides this case. Skip OCR and diff inspection. Ask for independent changes targeting the base branch.
+2. **Review count.** Count submitted reviews by the authenticated account on this PR across all pages. Match `user.login` and require a populated `submitted_at`. A `COMMENTED` review and a separate `APPROVED` review count as two records. If seven or more reviews already exist, the detached reviewer closes the PR with an explanation in place of an eighth review. Link recurring findings, explain why the work has not converged and describe an acceptable smaller design or split. Recheck the count and publication guard before closure.
+3. **Large change.** Use the full PR's `changed_files` count, falling back to `git --no-pager diff --name-only "$base_sha..$head_sha"` when unavailable. At **10 or more files**, check these criteria before detailed code review. Inspect enough of the proposal to substantiate the decision. A violation is a policy P0. Name it, stop the code review and use the blocker rows in the verdict table.
+
+   - **Description.** Check the PR against the target branch's `.github/pull_request_template.md`. Require a concrete `Summary`, `Current state` (entry point, observed and expected results, target SHA), `What this PR changes` (smallest complete change, deployment impact and exclusions) and `Evidence this PR achieves its goal` (before/after commands, revisions and output, regression test, UI evidence when applicable and unverified items). Missing, empty or boilerplate sections fail the gate.
+   - **The objective is focused.** One problem and one outcome. Unrelated features, refactors, compatibility layers or a second feature bundled in the diff fail the gate. Those belong in a separate PR.
+   - **The change is the minimal design.** It reuses the owning code's existing state, helpers, components or APIs. A parallel implementation of the same job, a bespoke state machine or speculative abstraction added alongside the existing path fails the gate, and so does reworking shared machinery to carry one new feature.
+
+**Review the supplied range**
+
+Follow `open-code-review-delegate` for preview, rules and coverage. This contract controls the range, severity threshold and publication. Split `changeset` into `from` and `to` at `..`. Run preview and resolve rules for each reviewable path. After a rebase or force-push, OCR may compute a different merge base. The exact two-commit `git diff` below remains authoritative. Reconcile both file lists, including removals, and check the target tip for changes inherited from the base branch.
+
+```bash
+ocr delegate preview --format json --from "$from" --to "$to"
+ocr delegate rule --format json --from "$from" --to "$to" "$path"
+git --no-pager diff --no-ext-diff --no-textconv --no-color "$changeset" --
+```
+
+Account for every substantive change. Include OCR delegation coverage (`total_files`, `reviewed_files`, `skipped_files`, `coverage_rate`) and reasons for skipped files. On an empty `sha..sha` range, report zero changed files and recheck the discussion and affected code. Address every substantive maintainer concern, including requests for reproduction or validation, with a link and supporting evidence or the specific observation still needed.
+
+1. **Establish the need on the target branch.** From the description and discussion, identify the supported entry point, input or state transition, current result, and expected result. Trace that path on the fetched target-branch tip and cite the tip, caller, and behavior in the review. The PR's `base_sha` may be older. Use both when target-branch changes affect the reported behavior or the proposed fix. Check whether the workflow was replaced or the issue already fixed. A suspicious branch in a helper only establishes a plausible defect until a supported caller reaches it or the shared interface explicitly guarantees the behavior. If the reported entry point is obsolete, look for an active one. For non-bug PRs, verify the actual gap, affected callers, and acceptance criteria. When the available evidence cannot establish the claimed behavior, name the missing observation and ask for evidence through the supported entry point.
+2. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. A maintainer-approved scope change can settle a finding. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
+3. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
+4. **Verify the smallest complete change.** Identify the root cause, the behavior the fix must deliver, and the existing contracts it must preserve. Compare the PR with a narrower implementation using the owning code's existing state, helpers, or APIs. Check caller-visible changes in configuration, failure paths, fallback behavior, and resource lifetimes. Determine which changes the fix requires and which impose a separate trade-off, such as removing a supported configuration path. State the impact and evidence for any material trade-off and check whether it is within the agreed scope. A complete fix may need to reach a caller outside the diff. When extra scope is material enough to block, name the smaller complete alternative and explain how it preserves the verified behavior. Prefer a focused regression through the owning entry point.
+
+**Example checks**
+
+- For a parser or integration, trace the disputed input back to the producer. A hand-built archive proves how the consumer handles its contents. Before calling that behavior a regression, cite a supported producer that emits those contents, a real sample, or an explicit input contract. When an author links a follow-up issue, check its scope and evidence. Leave speculative format extensions there. Keep a verified regression in a supported workflow blocking even if a separate issue tracks it.
+- An editor fix cites a removed operator. Verify an active caller sets the controlled value to an empty string while the editor stays mounted. A predicate test can prove the value branch. Establish reachability separately, or ask for a supported reproduction before approving.
+- A filter fix adds an HTTP parameter. Trace the user input through its state owner, dependent hooks, query key, and outgoing request. Two calls to a hook with local state can hold different values. If the parameter's source stays empty, the patch fails its stated goal. Check other consumers of the filter hook before proposing where to share the input.
+
+**Findings and verdict**
+
+- Report only `P0` (critical) and `P1` (major) findings, overriding broader OCR reporting guidance. Code P0 covers data loss, a security hole or broken core behavior. P1 covers a major correctness or contract violation with a user-visible effect. Exclude `P2` and lower findings, including style, naming, formatting and optional cleanups.
+- Verify the provenance of every finding. Show the relevant base and head evidence and explain how the issue affects the PR's verified objective or a supported caller. A bug can predate the PR and still block approval when this PR claims to fix it and the patch leaves it reproducible. A disproven premise or separable scope expansion may also block approval when its impact is material. Leave unrelated pre-existing defects and minor simplifications out of blocking findings.
+- In a follow-up review, link each rechecked finding to its original discussion and state the evidence of resolution, the verified problem that remains, the specific evidence still needed, or the agreed scope change or deferral. A one-sentence disposition is enough for a verified fix.
+- Finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. Cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
+- Explicitly withdraw a finding when evidence overturns it and reassess the verdict. A scope argument warrants checking the linked work and whether the disputed behavior is part of the supported workflow.
+
+| Outcome | Publish | Record |
+|---|---|---|
+| Declared stack, or a verified blocker on the current head that the active request does not cover | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
+| Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
+| Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
+| Complete review establishes need, effect and minimum scope, with all material gaps and blockers resolved | `COMMENT` with the review, then `APPROVE` and `ci` | Actual approval and label results |
+| Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
+
+**Publish and finish**
+
+Apply the publication guard before the first write. For a review, set `event` to `COMMENT` or `REQUEST_CHANGES` and write `review.md` in your state directory. Run each publication step separately there. Capture the response's `html_url`. Reserve “No blocking findings.” for a complete clean review. After an uncertain write, check for its effect before retrying.
+
+```bash
+gh api "repos/$repo/pulls/$n/reviews" -X POST \
+  -f event="$event" -f commit_id="$head_sha" -F body=@review.md --jq .html_url
+```
+
+For a clean review, confirm the PR is still open at the assigned SHA after the comment succeeds. Then approve that SHA. Stop on any failed step or head change. A comment alone leaves the prior approval state in force.
+
+```bash
+gh api "repos/$repo/pulls/$n/reviews" -X POST -f event=APPROVE -f commit_id="$head_sha"
+```
+
+After verifying approval and the current head, run `gh pr edit "$n" --repo "$repo" --add-label ci`.
+
+For the review-count rule alone, save the explanation in `close.md` and capture the exact comment URL from the POST response.
+
+```bash
+gh api "repos/$repo/issues/$n/comments" -X POST -F body=@close.md --jq .html_url
+```
+
+Only after the comment succeeds and a fresh check confirms the open state and assigned head, run `gh pr close "$n" --repo "$repo"`.
+
+Remove only your own worktree with `git -C "$repo_root" worktree remove --force "$tree"`. Leave the state directory to the orchestrator. As your last action, write exactly one line to the supplied `status.txt` even after failure. Use the actual PR number first, followed by the result. Omit findings text.
 
 ```text
-<n> published <REQUEST_CHANGES|COMMENT|already-published|CLOSED> url=<review-or-comment-url> approve=<yes|no> label=<yes|no> worktree=<removed|failed> incomplete=<none|remaining work>
-<n> failed <stage> incomplete=<remaining work>
+<n> published <REQUEST_CHANGES|COMMENT|already-published|CLOSED> url=<review-url|comment-url> approve=<yes|no> label=<yes|no> worktree=<removed|failed> incomplete=<none|what is left>
+<n> failed <stage> incomplete=<what is left>
 ```
+
+Use `published` once the review is posted or confirmed and `CLOSED` only after confirmed closure. If approval, labeling or cleanup then fails, preserve the published URL and record the failed step in `incomplete`. Use `failed` if publication or closure could not be completed. Include the comment URL if the explanation was posted before a failed closure.
 
 ## 3. Reap every reviewer session
 
-After dispatch, take one local snapshot of this repo's named sessions and any matching state directories. Include results already captured during §2. Use process ownership and local files. Given a successful Phase 1 screen, a running reviewer is current only if its `dispatch.txt` head matches the entry for its key. A missing entry, missing `dispatch.txt` or unequal SHA is stale. Confirm ownership by identity and PID, including when a session record says it exited.
+Take **one local snapshot** after the dispatch step, even if it launched nothing. Enumerate this repository's named sessions from every round and matching `$HOME/pr-review/<key>` directories, including orphans. Use the same table for individual keys encountered in §2. Count each attempt once. Use the launcher listing, process identity, recorded PID, `dispatch.txt` and `status.txt`. Keep the sweep independent of GitHub and session logs.
+
+A current session has a `dispatch.txt` SHA matching the successful Phase 1 entry for the same key. A different SHA is stale. Absence from a successful screen is also stale. A missing or unreadable dispatch record is **stale (unverified)**. Check the actual owner even when a job record says `done` or its listing disappeared. A live process takes precedence over a status file.
 
 | Local state | Action | Report |
 |---|---|---|
-| Live, current, healthy | Leave running | In flight |
-| Live and stale, or confirmed launch fault | Stop and confirm exit, then clean up | Abnormal, with the reason |
-| Exited or orphaned, with a valid `<n> published ...` summary | Capture result and clean up | Review results |
-| Exited or orphaned, with a failure or missing summary | Capture failure and clean up | Abnormal |
+| Running, current and healthy | Adopt and leave its directory and worktree alone | In flight |
+| Running with stale or unverified head, or confirmed launch fault | Stop that session, confirm exit and clean up | Abnormal with reason |
+| Exited or orphaned with matching `<n> published ...` | Capture the status and clean up | Review results |
+| Exited or orphaned with `<n> failed ...`, invalid or missing status | Capture the failure and clean up | Abnormal |
 
-For duplicate live names, keep the one that can be uniquely verified as the current owner. Stop the others, or all duplicates if ownership is ambiguous, and record the fault. Wait only for a process you are stopping. If the launcher leaves a survivor, terminate the verified owner directly and confirm that no matching process remains.
+**Confirm exit before cleanup.** For duplicate live names, keep the uniquely verified current owner. Stop the other attempts, or all duplicates if none can be identified as current. Report the duplicate fault. Protect any state or worktree still in use. Stop by exact session name or identity and wait only for that stop, with a bounded timeout. Check the launcher listing and the matching processes. If the launcher reports “session not found” but the verified process survives, terminate its PID directly and recheck. While ownership remains unresolved, report the fault and keep the occupied state intact.
 
-After exit, read the status before deleting scratch state. Remove only the registered worktree for this attempt and its matching state directory. Treat already absent paths as cleaned and report cleanup failures accurately. Retry qualified failed assignments through dispatch. If prior round results establish consecutive exits without a summary, the orchestrator can take over a code review after exit and the dispatch preflight, using the same Reviewer contract.
+**Reap local state.** Capture the title, head, status line and URL before deleting the directory. Check `git worktree list --porcelain` and remove the exact registered worktree with `git -C "$repo_root" worktree remove --force "$tree"` if still present. Remove only the matching scratch directory under `$HOME/pr-review/` after verifying its key and owner. Already absent paths count as cleaned. If cleanup fails, retain the record and report the failure for recovery. Leave published GitHub reviews intact.
 
-## 4. Screen Phase 2
+**Retry.** While dispatching, retry an eligible failed or stale assignment through §2 after cleanup. Failures discovered in the final sweep are eligible for retry on the next fresh screen. Only after consecutive rounds establish exits without a summary for the same PR may the orchestrator take over its code review. Confirm exit, repeat preflight and use the supplied `changeset` and Reviewer contract. Keep the closure decision exclusive to a detached reviewer.
+
+## 4. Merge reminders — screen Phase 2 once, here
 
 ```bash
-python3 "$HOME/.agents/skills/handle-pr/scripts/screen_prs.py" --phase 2 --format json
+python3 "$skill_dir/scripts/screen_prs.py" --phase 2 --format json
 ```
 
-Run immediately after the sweep, once. Report every returned PR as a merge reminder. The script requires `ci`, at least one reported check, zero failing or pending checks and an approval as the latest state-changing review by this account on the current head. It excludes WIP and declared stacks. The result reflects whichever reviews GitHub had received at screening time.
+Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
+
+Phase 2 excludes WIP titles and declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
 
 ## Final response
 
-Group the report in this order. Give each item its PR link, title and head SHA where known.
+Use one line per reviewer attempt, followed by one line per merge reminder. Include `[#<n>](https://github.com/<repo>/pull/<n>)`, title and head SHA when available. Retain separate rows for a reaped attempt and its replacement. Link to the recorded GitHub URL for reasoning. Omit skipped PRs, queue counts and skip reasons.
 
-1. **Review results** — event, approval, `ci` status and published URL after successful cleanup. Mark `CLOSED` as closed, `incomplete=blocker:...` as a standing change request, and other incomplete comments as pending evidence.
-2. **In flight** — how long each current reviewer had been running at the sweep.
-3. **Abnormal** — local failure, stale assignment, launch fault or failed cleanup. State whether cleanup or redispatch occurred. A future retry depends on the next screen.
-4. **Merge reminders** — check status for each returned PR.
+1. **Review results** — completed cleanup, event, approval, `ci` label status and recorded `url=` link. Report `CLOSED` with its closing comment. Mark `incomplete=blocker:...` as an existing change request still open and evidence requests as pending evidence. Identify partial publication failures by step. Empty text is `No reviews completed.`
+2. **In flight** — current sessions and elapsed time at the snapshot. Empty text is `No reviewers running.`
+3. **Abnormal** — failed, missing or invalid summary, stale or duplicate session, launch fault or failed cleanup. State the reason, cleanup outcome and whether a new reviewer was dispatched. Record any screening error here. Empty text is `No abnormal reviewers.`
+4. **Merge reminders** — check status for every Phase 2 result. Empty text is `No merge reminders.`
 
-When Phase 1 is empty and the sweep finds no sessions or orphaned state, show only **Merge reminders** if any exist. For a successful round with an empty Phase 1, no reviewer state and no reminders, respond with `No PRs reviewed this round.` Otherwise include all four sections and mark empty sections briefly. Keep skipped PRs and skip reasons out of the report.
+When both screens succeed, Phase 1 is empty and there are no reviewer sessions, results or orphaned state, show only **Merge reminders** if any qualify. If Phase 2 is also empty, respond with exactly `No PRs reviewed this round.` In every other case, include all four sections in order.
