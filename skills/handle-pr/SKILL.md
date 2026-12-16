@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions using local status files, and report merge reminders. Reviewers verify the PR's need on the target branch, address substantive maintainer feedback, and check the smallest complete change through its real entry point before approving and adding `ci`. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions using local status files, and report merge reminders. Reviewers verify the PR's need on the target branch, address substantive maintainer feedback, and check the smallest complete change through its real entry point before approving and adding `ci` where the repository expects it. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -9,7 +9,7 @@ Run from inside the checkout under review. Set `skill_dir` to the absolute direc
 
 Run §§1–4 in order, once each. Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
 
-The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and the `ci` label. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for results and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
+The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for results and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
 
 ## 1. Screen Phase 1
 
@@ -125,7 +125,7 @@ Account for every substantive change. Include OCR delegation coverage (`total_fi
 
 **Example checks**
 
-- For a parser or integration, trace the disputed input back to the producer. A hand-built archive proves how the consumer handles its contents. Before calling that behavior a regression, cite a supported producer that emits those contents, a real sample, or an explicit input contract. When an author links a follow-up issue, check its scope and evidence. Leave speculative format extensions there. Keep a verified regression in a supported workflow blocking even if a separate issue tracks it.
+- For a parser or integration, trace the disputed input back to the producer. A hand-built archive proves how the consumer handles its contents. Before calling that behavior a regression, cite a supported producer that emits those contents, a real sample, or an explicit input contract. When an author links a follow-up issue, check its scope and evidence. Leave speculative format extensions there. A verified regression in a supported workflow stays blocking when the PR introduces it or claims to fix it. When the defect predates the PR and the author explains that it is separately tracked by a linked issue, deferred, or outside this PR's scope, that is an author scope-out reason under the follow-up rules: record the deferral and proceed to the verdict.
 - An editor fix cites a removed operator. Verify an active caller sets the controlled value to an empty string while the editor stays mounted. A predicate test can prove the value branch. Establish reachability separately, or ask for a supported reproduction before approving.
 - A filter fix adds an HTTP parameter. Trace the user input through its state owner, dependent hooks, query key, and outgoing request. Two calls to a hook with local state can hold different values. If the parameter's source stays empty, the patch fails its stated goal. Check other consumers of the filter hook before proposing where to share the input.
 
@@ -134,16 +134,16 @@ Account for every substantive change. Include OCR delegation coverage (`total_fi
 - Report only `P0` (critical) and `P1` (major) findings, overriding broader OCR reporting guidance. Code P0 covers data loss, a security hole or broken core behavior. P1 covers a major correctness or contract violation with a user-visible effect. Exclude `P2` and lower findings, including style, naming, formatting and optional cleanups.
 - Verify the provenance of every finding. Show the relevant base and head evidence and explain how the issue affects the PR's verified objective or a supported caller. A bug can predate the PR and still block approval when this PR claims to fix it and the patch leaves it reproducible. A disproven premise or separable scope expansion may also block approval when its impact is material. Leave unrelated pre-existing defects and minor simplifications out of blocking findings.
 - In a follow-up review, link each rechecked finding to its original discussion and state the evidence of resolution, the verified problem that remains, the specific evidence still needed, or the agreed scope change or deferral. A one-sentence disposition is enough for a verified fix.
-- A finding I already posted is not a new finding, and restating it is never the answer to a reply. Equivalent ways to scope it out: the PR description lists it under out of scope; the author replies with a reason deferring it out of this PR; or a maintainer approves the scope change. Any of the three closes the finding for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker. Never require maintainer approval when the description or the author has already scoped it out with a reason.
+- A finding I already posted is not a new finding, and restating it is never the answer to a reply. Equivalent ways to scope it out: the PR description lists it under out of scope; the author replies with a reason deferring it out of this PR; or a maintainer approves the scope change. Any of the three closes the finding for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker. Never require maintainer approval when the description or the author has already scoped it out with a reason. An author's explanation that a finding predates the PR and is separately tracked in a linked issue, deferred, or not part of this PR is such a reason: verify any linked issue's scope and evidence, record the deferral in one sentence, and proceed to the verdict. Do not keep the finding blocking and do not ask for another explicit maintainer decision.
 - Finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. Cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
-- Explicitly withdraw a finding when evidence overturns it and reassess the verdict. A scope argument warrants checking the linked work and whether the disputed behavior is part of the supported workflow.
+- Explicitly withdraw a finding when evidence overturns it and reassess the verdict. A scope argument warrants checking the linked work and whether the disputed behavior is part of the supported workflow; when the author scopes out a pre-existing defect as separately tracked, deferred, or out of this PR's scope, record the deferral and proceed to the verdict instead of re-blocking on it.
 
 | Outcome | Publish | Record |
 |---|---|---|
 | Declared stack, or a verified blocker on the current head that the active request does not cover | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
 | Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
 | Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
-| Complete review establishes need, effect and minimum scope, with all material gaps and blockers resolved | `COMMENT` with the review, then `APPROVE` and `ci` | Actual approval and label results |
+| Complete review establishes need, effect and minimum scope, with all material gaps and blockers resolved | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
 | Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
 
 **Publish and finish**
@@ -161,7 +161,7 @@ For a clean review, confirm the PR is still open at the assigned SHA after the c
 gh api "repos/$repo/pulls/$n/reviews" -X POST -f event=APPROVE -f commit_id="$head_sha"
 ```
 
-After verifying approval and the current head, run `gh pr edit "$n" --repo "$repo" --add-label ci`.
+After verifying approval and the current head, run `gh pr edit "$n" --repo "$repo" --add-label ci`, except for `infiniflow-ai/ragflow_enterprise`: do not add the `ci` label or any other CI-trigger label there. On that repository the author applies `ci` or `merge_oss_ci` to trigger CI; skip labeling and record `label=no` in status.txt.
 
 For the review-count rule alone, save the explanation in `close.md` and capture the exact comment URL from the POST response.
 
@@ -213,7 +213,7 @@ Phase 2 excludes WIP titles and declared stacks. It requires `ci`, at least one 
 
 Use one line per reviewer attempt, followed by one line per merge reminder. Include `[#<n>](https://github.com/<repo>/pull/<n>)`, title and head SHA when available. Retain separate rows for a reaped attempt and its replacement. Link to the recorded GitHub URL for reasoning. Omit skipped PRs, queue counts and skip reasons.
 
-1. **Review results** — completed cleanup, event, approval, `ci` label status and recorded `url=` link. Report `CLOSED` with its closing comment. Mark `incomplete=blocker:...` as an existing change request still open and evidence requests as pending evidence. Identify partial publication failures by step. Empty text is `No reviews completed.`
+1. **Review results** — completed cleanup, event, approval, `ci` label status (for `infiniflow-ai/ragflow_enterprise`, report that labeling is author-managed and skipped) and recorded `url=` link. Report `CLOSED` with its closing comment. Mark `incomplete=blocker:...` as an existing change request still open and evidence requests as pending evidence. Identify partial publication failures by step. Empty text is `No reviews completed.`
 2. **In flight** — current sessions and elapsed time at the snapshot. Empty text is `No reviewers running.`
 3. **Abnormal** — failed, missing or invalid summary, stale or duplicate session, launch fault or failed cleanup. State the reason, cleanup outcome and whether a new reviewer was dispatched. Record any screening error here. Empty text is `No abnormal reviewers.`
 4. **Merge reminders** — check status for every Phase 2 result. Empty text is `No merge reminders.`
