@@ -4,8 +4,9 @@
 Selection algorithm (computed, not judged):
 
   candidates = (open AND review-requested:me) UNION (open AND reviewed-by:me)
-  drop any candidate that is a draft, conflicts, or has a failing check
-  (Phase 2 additionally drops a candidate with a pending check)
+  drop any candidate that is a draft, has "WIP" in the title (treated like a
+  draft in both phases), conflicts, or has a failing check (Phase 2 additionally
+  drops a candidate with a pending check)
   Phase 1 (review) keeps a candidate when either
       - I have never left a review on it, or
       - the PR author spoke after my last review. Only the author's own words
@@ -14,8 +15,6 @@ Selection algorithm (computed, not judged):
         returned verbatim; whether the author's reply settles my finding is left
         to the LLM, not decided here.
   Phase 2 (merge-ready) keeps a candidate when
-      - its title is not a work in progress (no "WIP" word: a WIP PR is never
-        a merge reminder, whatever its approval state), and
       - its body does not declare it stacked on another PR (`stacked_on` set):
         a stacked PR carries its parent's diff, so merging it lands two PRs at
         once. Phase 1 still emits it -- the reviewer blocks it outright, which
@@ -441,13 +440,14 @@ def screen_pr(
 ) -> tuple[dict | None, str]:
     """Return (entry, skip_reason) for one candidate under the requested phase.
 
-    `candidate` is the row from `gh pr list`. A confirmed draft/conflict there is
-    cheap proof, so those PRs are dropped without any further call; anything else
-    still needs the authoritative REST re-read before it can be emitted.
+    `candidate` is the row from `gh pr list`. A confirmed draft/WIP title or
+    conflict there is cheap proof, so those PRs are dropped without any further
+    call; anything else still needs the authoritative REST re-read before it can
+    be emitted.
     """
     if candidate is not None:
-        if candidate.get("isDraft"):
-            return None, "draft"
+        if candidate.get("isDraft") or WIP_TITLE.search(candidate.get("title") or ""):
+            return None, "draft or WIP in title"
         if candidate.get("mergeable") == "CONFLICTING":
             return None, "conflicting"
 
@@ -460,6 +460,8 @@ def screen_pr(
         return None, "merged"
     if pr.get("draft"):
         return None, "draft"
+    if WIP_TITLE.search(pr.get("title") or ""):
+        return None, "WIP in title"
     if pr.get("mergeable") is not True:
         return None, f"mergeable={pr.get('mergeable')}/{pr.get('mergeable_state')}"
 
@@ -589,8 +591,6 @@ def phase2_entry(
     when selecting the latest state-changing review. A later APPROVED or
     CHANGES_REQUESTED review on the current head determines readiness.
     """
-    if WIP_TITLE.search(entry["title"]):
-        return None, "WIP in title"
     if entry.get("stacked_on"):
         return None, f"stacked on #{entry['stacked_on']}"
     if "ci" not in entry["labels"]:

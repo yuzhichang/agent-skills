@@ -19,7 +19,7 @@ python3 "$skill_dir/scripts/screen_prs.py" --phase 1 --format json
 
 Use the returned `repo`, `user` and `prs`. Dispatch only entries from a successful Phase 1 screen. An empty list skips dispatch. Still run §§3–4. If screening fails, report the error, skip dispatch and limit cleanup to confirmed exits and launch faults. Preserve live sessions whose freshness cannot be determined. Keep `--debug` output local.
 
-The script owns eligibility. It combines `review-requested` and `reviewed-by` candidates, checks open state, draft, mergeability and CI, then selects first reviews, author replies and changed heads. The latest run per app and check name counts. Failed checks block both phases, pending checks block Phase 2, and CodeRabbit is ignored by default.
+The script owns eligibility. It combines `review-requested` and `reviewed-by` candidates, checks open state, draft or WIP title, mergeability and CI, then selects first reviews, author replies and changed heads. A PR whose title contains the word `WIP` is skipped like a draft in both phases. The latest run per app and check name counts. Failed checks block both phases, pending checks block Phase 2, and CodeRabbit is ignored by default.
 
 - `never-reviewed` normally starts at the merge base. `changeset_from=base` records the fallback to the PR base SHA.
 - `head-moved-since-my-review` starts at the previous reviewed SHA. `author-replied-since-my-review` takes precedence when both triggers apply. An unchanged head can have `changeset_from=none` with an empty `sha..sha` range and still require a response.
@@ -245,7 +245,7 @@ python3 "$skill_dir/scripts/screen_prs.py" --phase 2 --format json
 
 Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
 
-Phase 2 excludes WIP titles and declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
+Both phases skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
 
 ## Final response
 

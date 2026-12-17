@@ -233,14 +233,23 @@ check("p2 does not parse my inline comments for blockers",
       inline_comments=[comment(ME, "2026-01-02T00:00:00Z", "P0: data loss")])
 check("p2 clean text passes",
       pr(), [review(ME, "APPROVED", body="No blocking findings.")], False, True)
-# A work-in-progress title is never a merge reminder, however approved it is.
+# A work-in-progress title is skipped like a draft in both phases.
+check("p1 WIP title is skipped like a draft",
+      pr(title="WIP refactor(ingestion): consolidate helpers", requested_reviewers=[{"login": ME}]),
+      [], False, False)
+check("p1 wip title stays skipped after author reply",
+      pr(title="wip: still drafting", requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED")], False, False,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "ready")])
 check("p2 WIP title is not merge-ready",
       pr(title="WIP refactor(ingestion): consolidate helpers"), [review(ME, "APPROVED")],
       False, False)
 check("p2 wip title is case-insensitive",
       pr(title="wip: still drafting"), [review(ME, "APPROVED")], False, False)
-check("p2 title with wip inside a word is not WIP",
-      pr(title="swipe gesture support"), [review(ME, "APPROVED")], False, True)
+check("title with wip inside a word is not WIP",
+      pr(title="swipe gesture support", requested_reviewers=[{"login": ME}]),
+      [review(ME, "APPROVED")], True, True, "author-replied-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "done")])
 
 # --- Stacked PRs: refused on the body, never merged --------------------------
 # A PR declaring a stack carries its parent's diff. Phase 1 emits it so the
