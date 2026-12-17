@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions using local status files, and report merge reminders. Reviewers verify the PR's need on the target branch, address substantive maintainer feedback, and check the smallest complete change through its real entry point before approving and adding `ci` where the repository expects it. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
 ---
 
 # Handle PR
@@ -97,16 +97,28 @@ gh api --paginate "repos/$repo/pulls/$n/comments"
 Apply these rules in order. Once a rule determines the verdict, proceed to publication and cleanup. Otherwise complete the code review below.
 
 1. **Declared stack.** For `reason=stacked-on-pr`, publish `REQUEST_CHANGES` with the supplied `verdict_reason`. The declaration alone decides this case. Skip OCR and diff inspection. Ask for independent changes targeting the base branch.
-2. **Review count.** Count submitted reviews by the authenticated account on this PR across all pages. Match `user.login` and require a populated `submitted_at`. A `COMMENTED` review and a separate `APPROVED` review count as two records. If seven or more reviews already exist, the detached reviewer closes the PR with an explanation in place of an eighth review. Link recurring findings, explain why the work has not converged and describe an acceptable smaller design or split. Recheck the count and publication guard before closure.
-3. **Large change (bug fixes only).** Use the description, linked issues and actual changes to determine whether the PR primarily fixes an existing defect. All other PRs, including features, proceed directly to full code review regardless of file count.
+2. **Review count.** Count submitted reviews by the authenticated account on this PR across all pages. Match `user.login` and require a populated `submitted_at`. A `COMMENTED` review and a separate `APPROVED` review count as two records. If nine or more reviews already exist, the detached reviewer closes the PR with an explanation in place of a tenth review. Link recurring findings, explain why the work has not converged and describe an acceptable smaller design or split. Recheck the count and publication guard before closure.
 
-   For a bug fix, use the full PR's `changed_files` count, falling back to `git --no-pager diff --name-only "$base_sha..$head_sha"` when unavailable. At **10 or more files**, check these criteria before detailed code review. Inspect enough of the proposal to substantiate the decision. A violation is a policy P0. Name it, stop the code review and use the blocker rows in the verdict table.
+**Classify the PR**
 
-   - **Description.** Check the PR against the target branch's `.github/pull_request_template.md`. Require a concrete `Summary`, `Current state` (entry point, observed and expected results, target SHA), `What this PR changes` (smallest complete change, deployment impact and exclusions) and `Evidence this PR achieves its goal` (before/after commands, revisions and output, regression test, UI evidence when applicable and unverified items). Missing, empty or boilerplate sections fail the gate.
-   - **The objective is focused.** One problem and one outcome. Unrelated features, refactors, compatibility layers or a second feature bundled in the diff fail the gate. Those belong in a separate PR.
-   - **The change is the minimal design.** It reuses the owning code's existing state, helpers, components or APIs. A parallel implementation of the same job, a bespoke state machine or speculative abstraction added alongside the existing path fails the gate, and so does reworking shared machinery to carry one new feature.
+Classify every PR by its primary outcome, including API, performance and infrastructure changes. Check the description, linked issues, discussion and actual changes against the target branch, including on incremental reviews. File count and title prefixes have no weight.
 
-**Review the supplied range**
+- **Bug-fix** covers restoring an existing contract and refactoring or maintaining an existing capability. Apply the focus gate below when a fix bundles an unrelated feature, including when both are stated as equal goals.
+- **Feature** adds or intentionally expands a capability for users, API clients or operators. Include supporting fixes and refactors in the feature review. Proceed directly to requirement analysis.
+
+**Bug-fix gate (including refactors)**
+
+Apply all three checks to every bug-fix PR before detailed review. Inspect enough of the full proposal to verify each failure. Report verified violations together as policy P0 blockers, separate from code findings. Cite the evidence, explain the smallest correction or split, then stop and use the blocker rows in the verdict table.
+
+- **Description.** Check the target branch's `.github/pull_request_template.md`. Require a concrete `Summary`, `Current state` (entry point, observed and expected results, target SHA), `What this PR changes` (smallest complete change, deployment impact and exclusions) and `Evidence this PR achieves its goal` (before/after commands, revisions and output, regression test, UI evidence when applicable and unverified items). Missing, empty or boilerplate sections fail the gate. For a behavior-preserving refactor, accept the design problem, invariants and before/after evidence of equivalent behavior in place of a failing reproduction.
+- **Focused objective and scope.** Require one problem and one outcome. Split off unrelated fixes, features, refactors or compatibility layers. Include changes across callers needed to deliver the outcome.
+- **Minimal design.** Check reuse of the owning code's state, helpers, components and APIs. Flag parallel implementations, bespoke state machines, speculative abstractions or shared rewrites when a smaller design delivers the same verified outcome. Identify that alternative and the contracts it preserves.
+
+**Requirement analysis**
+
+Identify the affected user or caller, supported entry point, input or state transition, current result and acceptance criteria. Trace that path on the fetched target tip and cite the tip, caller and behavior. Compare with `base_sha` when the target has moved in a relevant way. Check for a replacement workflow, an existing solution or a fix already on the target. A helper branch establishes a plausible defect until a supported caller reaches it or an interface guarantees it. For refactors, identify the design goal and behavior to preserve. For features, establish the unmet scenario and expected benefit from the PR, linked requirements and discussion. Ask a precise question about any consequential unknown. Avoid inferring product goals from the implementation.
+
+**Technical review of the supplied range**
 
 Follow `open-code-review-delegate` for preview, rules and coverage. This contract controls the range, severity threshold and publication. Split `changeset` into `from` and `to` at `..`. Run preview and resolve rules for each reviewable path. After a rebase or force-push, OCR may compute a different merge base. The exact two-commit `git diff` below remains authoritative. Reconcile both file lists, including removals, and check the target tip for changes inherited from the base branch.
 
@@ -118,10 +130,10 @@ git --no-pager diff --no-ext-diff --no-textconv --no-color "$changeset" --
 
 Account for every substantive change. Include OCR delegation coverage (`total_files`, `reviewed_files`, `skipped_files`, `coverage_rate`) and reasons for skipped files. On an empty `sha..sha` range, report zero changed files and recheck the discussion and affected code. Address every substantive maintainer concern, including requests for reproduction or validation, with a link and supporting evidence or the specific observation still needed.
 
-1. **Establish the need on the target branch.** From the description and discussion, identify the supported entry point, input or state transition, current result, and expected result. Trace that path on the fetched target-branch tip and cite the tip, caller, and behavior in the review. The PR's `base_sha` may be older. Use both when target-branch changes affect the reported behavior or the proposed fix. Check whether the workflow was replaced or the issue already fixed. A suspicious branch in a helper only establishes a plausible defect until a supported caller reaches it or the shared interface explicitly guarantees the behavior. If the reported entry point is obsolete, look for an active one. For non-bug PRs, verify the actual gap, affected callers, and acceptance criteria. When the available evidence cannot establish the claimed behavior, name the missing observation and ask for evidence through the supported entry point.
-2. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
-3. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
-4. **Verify the smallest complete change.** Identify the root cause, the behavior the fix must deliver, and the existing contracts it must preserve. Compare the PR with a narrower implementation using the owning code's existing state, helpers, or APIs. Check caller-visible changes in configuration, failure paths, fallback behavior, and resource lifetimes. Determine which changes the fix requires and which impose a separate trade-off, such as removing a supported configuration path. State the impact and evidence for any material trade-off and check whether it is within the agreed scope. A complete fix may need to reach a caller outside the diff. When extra scope is material enough to block, name the smaller complete alternative and explain how it preserves the verified behavior. Prefer a focused regression through the owning entry point.
+1. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
+2. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
+3. **Check correctness and design quality.** Verify the acceptance criteria, security, data integrity, performance, failure paths, fallback behavior and resource lifetimes. Review API contracts, ownership, abstractions and extension points. Compare the change with a smaller complete solution using existing state, helpers or APIs. Trace the root cause for fixes and check invariants across callers for refactors. Account for configuration and deployment changes. Prefer regression evidence through the owning entry point.
+4. **Check the affected area.** For API changes, check compatibility with existing callers and ease of use. For performance changes, verify the claimed gains against the supplied evidence. For infrastructure changes, weigh operational benefits against added complexity.
 
 **Example checks**
 
@@ -129,13 +141,39 @@ Account for every substantive change. Include OCR delegation coverage (`total_fi
 - An editor fix cites a removed operator. Verify an active caller sets the controlled value to an empty string while the editor stays mounted. A predicate test can prove the value branch. Establish reachability separately, or ask for a supported reproduction before approving.
 - A filter fix adds an HTTP parameter. Trace the user input through its state owner, dependent hooks, query key, and outgoing request. Two calls to a hook with local state can hold different values. If the parameter's source stays empty, the patch fails its stated goal. Check other consumers of the filter hook before proposing where to share the input.
 
+**Product-aware code review (feature only)**
+
+Assess how the design delivers the stated benefit. Keep this assessment separate from correctness. Ground each concern in a specific scenario and cite the requirement, existing workflow or affected code.
+
+- **Product value.** Walk through the task before and after the change. Check what remains difficult or impossible today and whether an existing capability already serves the same users. For overlapping workflows, identify the actual gap and the cost of another entry point.
+- **Product trade-offs.** Check scope creep, defaults, discoverability and the number of decisions users must make. Compare new modes, settings, abstractions and maintenance costs with the benefit. For a concrete concern, describe a smaller alternative and what users would gain or lose.
+- **Decision boundary.** Explain material risks and cite any established product decision. Leave audience, priority and flexibility preferences to the product owner. If context is missing, ask the specific question that would change the assessment. A missing PRD or issue alone never delays approval.
+
 **Findings and verdict**
 
-- Report only `P0` (critical) and `P1` (major) findings, overriding broader OCR reporting guidance. Code P0 covers data loss, a security hole or broken core behavior. P1 covers a major correctness or contract violation with a user-visible effect. Exclude `P2` and lower findings, including style, naming, formatting and optional cleanups.
-- Verify the provenance of every finding. Show the relevant base and head evidence and explain how the issue affects the PR's verified objective or a supported caller. A bug can predate the PR and still block approval when this PR claims to fix it and the patch leaves it reproducible. A disproven premise or separable scope expansion may also block approval when its impact is material. Leave unrelated pre-existing defects and minor simplifications out of blocking findings.
+This contract overrides OCR reporting thresholds. Verify each finding against base and head, cite the affected path and explain the impact. A pre-existing defect can block when the PR claims to fix it and leaves it reproducible. Omit unrelated defects and style or formatting advice.
+
+- **Bug-fix.** Report only P0/P1 code correctness findings after the policy gate. P0 covers data loss, security holes or broken core behavior. P1 requires a major correctness or contract violation with a user-visible effect. Apply the same threshold to refactors. Keep optional design and product suggestions out of this review.
+- **Feature.** Use the following levels. For every blocker, show how the implementation causes the harm or conflicts with a documented constraint and what would resolve it.
+
+| Level | Feature review criterion | Disposition |
+|---|---|---|
+| P0 | Critical correctness, security or data integrity failure | Must fix, blocking |
+| P1 | Major correctness or architectural defect, or a design trade-off with demonstrated material risk to a supported scenario or a clear violation of an established product decision | Blocking by default. Cite the concrete consequence or decision and a viable correction |
+| P2 | Evidence-backed improvement to usability, scope or complexity | Author evaluates, non-blocking |
+| P3 | Personal preference or optional polish | Reference only, normally omit |
+
+For example, inferring a setting to save a step is P2 when the explicit setting works. A new mode that requires cloud access despite a documented offline-only requirement is P1. A reviewer's low estimate of demand alone never justifies blocking.
+
+**Review summary**
+
+For features, group the result under **Blocking Issues**, **Suggestions** and **Trade-offs** as applicable. Label each finding by dimension (correctness, design quality, product value or product trade-off) and severity. Put verified P0/P1 blockers in Blocking Issues and P2 and any useful P3 in Suggestions. Use Trade-offs for concrete consequences and open product decisions. Omit empty sections and avoid repeating an issue. Suggestions and questions about product preferences allow approval and require no author response, including on follow-up.
+
+For either track, hold approval for missing evidence only when a specific gap prevents verification of the target scenario, the agreed behavior or a material risk. Explain which check depends on the answer. For example, conflicting access rules in the PR and issue warrant asking which roles must be allowed before judging the implementation.
+
 - In a follow-up review, link each rechecked finding to its original discussion and state the evidence of resolution, the verified problem that remains, the specific evidence still needed, or the agreed scope change or deferral. A one-sentence disposition is enough for a verified fix.
 - A finding I already posted is not a new finding, and restating it is never the answer to a reply. Equivalent ways to scope it out: the PR description lists it under out of scope; the author replies with a reason deferring it out of this PR; or a maintainer approves the scope change. Any of the three closes the finding for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker. Never require maintainer approval when the description or the author has already scoped it out with a reason. An author's explanation that a finding predates the PR and is separately tracked in a linked issue, deferred, or not part of this PR is such a reason: verify any linked issue's scope and evidence, record the deferral in one sentence, and proceed to the verdict. Do not keep the finding blocking and do not ask for another explicit maintainer decision.
-- Finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. Cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
+- Once detailed review begins, finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. Cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
 - Explicitly withdraw a finding when evidence overturns it and reassess the verdict. A scope argument warrants checking the linked work and whether the disputed behavior is part of the supported workflow; when the author scopes out a pre-existing defect as separately tracked, deferred, or out of this PR's scope, record the deferral and proceed to the verdict instead of re-blocking on it.
 
 | Outcome | Publish | Record |
@@ -143,19 +181,19 @@ Account for every substantive change. Include OCR delegation coverage (`total_fi
 | Declared stack, or a verified blocker on the current head that the active request does not cover | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
 | Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
 | Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
-| Complete review establishes need, effect and minimum scope, with all material gaps and blockers resolved | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
+| Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
 | Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
 
 **Publish and finish**
 
-Apply the publication guard before the first write. For a review, set `event` to `COMMENT` or `REQUEST_CHANGES` and write `review.md` in your state directory. Run each publication step separately there. Capture the response's `html_url`. Reserve “No blocking findings.” for a complete clean review. After an uncertain write, check for its effect before retrying.
+Apply the publication guard before the first write. For a review, set `event` to `COMMENT` or `REQUEST_CHANGES` and write `review.md` in your state directory. Run each publication step separately there. Capture the response's `html_url`. Use “No blocking findings.” only after a complete review eligible for approval. After an uncertain write, check for its effect before retrying.
 
 ```bash
 gh api "repos/$repo/pulls/$n/reviews" -X POST \
   -f event="$event" -f commit_id="$head_sha" -F body=@review.md --jq .html_url
 ```
 
-For a clean review, confirm the PR is still open at the assigned SHA after the comment succeeds. Then approve that SHA. Stop on any failed step or head change. A comment alone leaves the prior approval state in force.
+For a review eligible for approval, confirm the PR is still open at the assigned SHA after the comment succeeds. Then approve that SHA. Stop on any failed step or head change. A comment alone leaves the prior approval state in force.
 
 ```bash
 gh api "repos/$repo/pulls/$n/reviews" -X POST -f event=APPROVE -f commit_id="$head_sha"
