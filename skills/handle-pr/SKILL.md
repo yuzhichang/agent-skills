@@ -1,15 +1,25 @@
 ---
 name: handle-pr
-description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, or list PRs ready to merge."
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, list PRs ready to merge, or clean up stale PRs."
 ---
 
 # Handle PR
 
 Run from inside the checkout under review. Set `skill_dir` to the absolute directory containing this file and `repo_root` to the checkout root. The script resolves the GitHub repository from `upstream` (falling back to `origin`) and the account from the authenticated `gh` session.
 
-Run §§1–4 in order, once each. Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
+Run §§1–4 in order, once each for a review round. Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
 
 The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for results and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
+
+## Tidy stale PRs
+
+When the user asks to clean up stale PRs, such as `清理过时PRs`, run this standalone command instead of §§1–4:
+
+```bash
+python3 "$skill_dir/scripts/tidy_prs.py" --repo "$repo" --apply
+```
+
+The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since that state began, then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old. Report its `RESULT_JSON` summary, including closed PRs and rebase failures.
 
 ## 1. Screen Phase 1
 
