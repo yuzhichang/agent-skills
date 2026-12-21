@@ -3,17 +3,20 @@
 
 Closes conflicted PRs whose author has had no comment or commit for 14 days,
 closes PRs continuously in CHANGES_REQUESTED for 7 days when the author has
-neither commented nor committed since that state began, and runs GitHub's
-"Update with rebase" on remaining open PRs whose latest commit is at least 14
-days old.
+neither commented nor committed since the latest CHANGES_REQUESTED review,
+reports PRs with an active CHANGES_REQUESTED review whose current head has
+failing checks and no author activity for 7 days as candidates for agent review
+(the agent decides whether the failure is related to the PR and closes when the
+author has not fixed it), and runs GitHub's "Update with rebase" on remaining
+open PRs whose latest commit is at least 14 days old.
 
 The default mode is a dry-run; pass --apply to perform writes. `--repo
 OWNER/NAME` selects the repository and otherwise resolves it from the current
 `gh` repository context. Mutating calls are serial and rate-limited.
 
 In --apply mode, a successful run records the repository and completion time in
-`$XDG_STATE_HOME/handle-pr/tidy_prs.json` (default:
-`~/.local/state/handle-pr/tidy_prs.json`). A repository whose last apply was
+`$XDG_CACHE_HOME/handle-pr/tidy_prs.json` (default:
+`~/.cache/handle-pr/tidy_prs.json`). A repository whose last apply was
 within the past 24 hours is skipped.
 """
 
@@ -23,10 +26,17 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from screen_ci_failed import fetch_failed_prs  # noqa: E402
+from screen_common import DEFAULT_IGNORE_CHECK  # noqa: E402
 
 REPO = ""
 OWNER = ""
@@ -342,7 +352,12 @@ def fetch_pr_activity_details(pr_numbers: list[int]) -> dict[int, dict]:
 
 
 def changes_requested_since(detail: dict) -> dt.datetime | None:
-    """Return when the current continuous CHANGES_REQUESTED state began."""
+    """Return when the latest CHANGES_REQUESTED review in the current state was submitted.
+
+    A new CHANGES_REQUESTED review restarts the 7-day clock even while the PR
+    remains in CHANGES_REQUESTED, so author activity after an earlier review
+    does not mask a later review that the author has not answered.
+    """
     events: list[tuple[dt.datetime, int, str, str]] = []
     for review in detail["reviews"]["nodes"]:
         state = review.get("state")
@@ -359,21 +374,13 @@ def changes_requested_since(detail: dict) -> dt.datetime | None:
         if created and user:
             events.append((parse_time(created), 0, user, "DISMISSED"))
     events.sort(key=lambda e: (e[0], e[1]))
-    latest: dict[str, str] = {}
-    in_state = False
-    start: dt.datetime | None = None
+    requested_at: dict[str, dt.datetime] = {}
     for ts, _order, user, state in events:
-        if state == "DISMISSED":
-            latest.pop(user, None)
+        if state == "CHANGES_REQUESTED":
+            requested_at[user] = ts
         else:
-            latest[user] = state
-        now_state = any(v == "CHANGES_REQUESTED" for v in latest.values())
-        if now_state and not in_state:
-            start = ts
-        elif not now_state:
-            start = None
-        in_state = now_state
-    return start if in_state else None
+            requested_at.pop(user, None)
+    return max(requested_at.values()) if requested_at else None
 
 
 def _matches_author(identity: dict | None, author: str) -> bool:
@@ -482,8 +489,8 @@ def update_with_rebase(number: int, apply: bool) -> str:
 
 
 def state_file_path() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".local", "state"
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
     )
     return Path(base) / "handle-pr" / "tidy_prs.json"
 
@@ -562,6 +569,10 @@ def main() -> int:
     resolve_mergeability(prs)
     log(f"open PRs: {len(prs)}")
 
+    _, failing_entries = fetch_failed_prs(REPO, re.compile(DEFAULT_IGNORE_CHECK))
+    failing_by_number = {entry["number"]: entry for entry in failing_entries}
+    log(f"CI-failing PRs: {len(failing_by_number)}")
+
     # --- Rule 1: conflicted PRs with no author activity for >= 2 weeks -----
     # GitHub only exposes current mergeability, not when the conflict began.
     # The PR author's last comment or commit older than 14 days is used as the
@@ -569,7 +580,9 @@ def main() -> int:
     cr_prs = [p for p in prs if p["reviewDecision"] == "CHANGES_REQUESTED"]
     conflict_prs = [p for p in prs if p["mergeable"] == "CONFLICTING"]
     detail_numbers = sorted(
-        {p["number"] for p in cr_prs} | {p["number"] for p in conflict_prs}
+        {p["number"] for p in cr_prs}
+        | {p["number"] for p in conflict_prs}
+        | set(failing_by_number)
     )
     details = fetch_pr_activity_details(detail_numbers) if detail_numbers else {}
     conflicted = [
@@ -584,7 +597,7 @@ def main() -> int:
             f"{pr['title']}"
         )
 
-    # --- Rule 2: CHANGES_REQUESTED >= 7d with no author activity ----------
+    # --- Rule 2: CHANGES_REQUESTED >= 7d with no author activity since the latest CR ---
     stale_changes = []
     for pr in cr_prs:
         detail = details[pr["number"]]
@@ -607,6 +620,34 @@ def main() -> int:
             f"author={((pr.get('author') or {}).get('login'))} {pr['title']}"
         )
 
+    # --- Rule 3 candidates: active CHANGES_REQUESTED + failing CI + inactive author
+    # These are reported for agent judgement, not closed by the script: the
+    # agent checks whether the failure is related to the PR and whether the
+    # author has failed to fix it in time.
+    ci_failed_candidates = []
+    pr_by_number = {p["number"]: p for p in prs}
+    for number, entry in sorted(failing_by_number.items()):
+        pr = pr_by_number.get(number)
+        if pr is None:
+            continue
+        detail = details[number]
+        start = changes_requested_since(detail)
+        if start is None or start > CUTOFF_7D:
+            continue
+        if author_activity_since(pr, detail, CUTOFF_7D):
+            continue
+        ci_failed_candidates.append((pr, entry, start))
+    log(
+        f"\n[rule 3 candidates] active CHANGES_REQUESTED with failing CI and author "
+        f"inactive >=7d (agent review, not auto-closed): {len(ci_failed_candidates)}"
+    )
+    for pr, entry, start in ci_failed_candidates:
+        failed = ",".join(check.get("name", "") for check in entry.get("failed_checks", []))
+        log(
+            f"  #{pr['number']} since={start.isoformat()} failed={failed} "
+            f"author={((pr.get('author') or {}).get('login'))} {pr['title']}"
+        )
+
     # --- Apply closes, deduplicating overlaps in rule priority order ------
     closed_numbers: set[int] = set()
     log("\n[apply closes]")
@@ -623,7 +664,7 @@ def main() -> int:
         if close_pr(n, CHANGES_REASON, apply):
             closed_numbers.add(n)
 
-    # --- Rule 3: update-with-rebase for all still-open PRs with old commit -
+    # --- Rule 4: update-with-rebase for all still-open PRs with old commit -
     rebase_candidates = [
         p
         for p in prs
@@ -631,7 +672,7 @@ def main() -> int:
         and last_commit_time(p) <= CUTOFF_14D
     ]
     log(
-        f"\n[rule 3] open PRs whose last commit is >=14d old: "
+        f"\n[rule 4] open PRs whose last commit is >=14d old: "
         f"{len(rebase_candidates)}"
     )
     results: dict[str, list[int]] = {}
@@ -642,7 +683,7 @@ def main() -> int:
             log(f"  #{pr['number']}: {status}")
         if apply:
             time.sleep(1)
-    log("\n[rule 3 summary]")
+    log("\n[rule 4 summary]")
     for status, numbers in sorted(results.items()):
         log(f"  {status}: {len(numbers)}")
 
@@ -658,6 +699,7 @@ def main() -> int:
         "open_prs": len(prs),
         "conflict_prs": [p["number"] for p in conflicted],
         "changes_requested_prs": [p["number"] for p, _ in stale_changes],
+        "ci_failed_candidates": [p["number"] for p, _entry, _start in ci_failed_candidates],
         "rebase_candidates": [p["number"] for p in rebase_candidates],
         "rebase_results": results,
         "closed": sorted(closed_numbers),

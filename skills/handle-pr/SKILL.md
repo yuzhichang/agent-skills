@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, list PRs ready to merge, or clean up stale PRs."
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, list PRs ready to merge, clean up stale PRs, or handle open PRs whose CI is failing."
 ---
 
 # Handle PR
@@ -11,29 +11,75 @@ Run §§1–4 in order, once each for a review round. Reviewers publish independ
 
 The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for results and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
 
-## Tidy stale PRs
+## Tidy stale PRs and failing CI
 
-When the user asks to clean up stale PRs, such as `清理过时PRs`, run this standalone command instead of §§1–4:
+When the user asks to clean up stale PRs, such as `清理过时PRs` or `处理过期PRs`, or to handle open PRs whose CI is currently failing, run these standalone steps in order instead of §§1–4.
+
+1. Tidy stale PRs:
 
 ```bash
 python3 "$skill_dir/scripts/tidy_prs.py" --repo "$repo" --apply
 ```
 
-The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since that state began, then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old. Report its `RESULT_JSON` summary, including closed PRs and rebase failures.
+The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs with an active `CHANGES_REQUESTED` review whose current head has failing CI checks and no author activity for 7 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old.
+
+2. Screen open PRs with currently failing CI:
+
+```bash
+python3 "$skill_dir/scripts/screen_ci_failed.py" --format json
+```
+
+The script returns every open PR whose current head has at least one failed check and no pending check. For each failed check it reports the name, conclusion, job URL, `run_id`, `job_id`, `run_attempt` and `retried` (`run_attempt > 1`). It counts only the latest run per app and check name, ignores CodeRabbit by default, and skips a PR that still has any pending check.
+
+3. Handle each returned PR. Judge every failed check against the PR's changed files, discussion and failed job log:
+
+```bash
+gh api "repos/$repo/pulls/$n/files" --paginate
+gh run view "$run_id" --repo "$repo" --job "$job_id" --log-failed
+```
+
+A failure is **unrelated** when it comes from runner or service infrastructure (no disk space, unhealthy container, network/table-creation timeout, upstream dependency) or from a file or test the PR does not touch, including a failure already present on the base branch. It is **related** when the failing test, lint, migration, build or file is part of the PR's diff or of the behavior the PR introduces. An author's or maintainer's verified explanation that a failure is unrelated is supporting evidence, not a substitute for checking the log and diff.
+
+- **Unrelated and `retried` is false (`run_attempt` 1):** rerun the failed jobs once:
+  ```bash
+  gh api -X POST "repos/$repo/actions/runs/$run_id/rerun-failed-jobs"
+  ```
+  Rerun a workflow run only when every failed check in it is unrelated. Keep writes serial and leave a short pause between them.
+- **Unrelated and `retried` is true:** do not rerun again. The run has already been retried and failed; include it in the report.
+- **Related:** post one comment on the PR mentioning the author (`@<author>`) asking them to resolve the CI failure promptly. Name the failing checks with the failing test, file or log evidence, link the failed run, write in English, and read existing comments first so the same request is not repeated for the same head and failure. Post serially with a short pause and record the comment URL:
+  ```bash
+  gh api "repos/$repo/issues/$n/comments" -X POST -F body=@comment.md --jq .html_url
+  ```
+  If the related failure is on the current head and the author has still not committed or commented for 7 days while an active `CHANGES_REQUESTED` review remains, close the PR with the failing check names and ask the author to fix them and reopen if the work is still necessary.
+- **Inconclusive:** make no write; list the PR for manual review.
+
+Report the script's stale-PR summary (closed PRs and rebase failures) and the CI handling results grouped as reruns triggered, unrelated failures still failing after a rerun, related failures with the `@author` comment links, and unresolved cases. Include PR links, failed check names and run links.
 
 ## 1. Screen Phase 1
 
 ```bash
-python3 "$skill_dir/scripts/screen_prs.py" --phase 1 --format json
+python3 "$skill_dir/scripts/screen_review_prs.py" --format json
 ```
 
 Use the returned `repo`, `user` and `prs`. Dispatch only entries from a successful Phase 1 screen. An empty list skips dispatch. Still run §§3–4. If screening fails, report the error, skip dispatch and limit cleanup to confirmed exits and launch faults. Preserve live sessions whose freshness cannot be determined. Keep `--debug` output local.
 
-The script owns eligibility. It combines `review-requested` and `reviewed-by` candidates, checks open state, draft or WIP title, mergeability and CI, then selects first reviews, author replies and changed heads. A PR whose title contains the word `WIP` is skipped like a draft in both phases. The latest run per app and check name counts. Failed checks block both phases, pending checks block Phase 2, and CodeRabbit is ignored by default.
+The script owns eligibility. It combines `review-requested` and `reviewed-by` candidates, checks open state, draft or WIP title, mergeability and CI, then selects first reviews, author replies and changed heads. A PR whose title contains the word `WIP` is skipped like a draft in both phases. The latest run per app and check name counts. Failed checks block both phases, pending checks block Phase 2, and CodeRabbit is ignored by default. The Phase 2 script owns eligibility the same way and is run separately in §4.
 
 - `never-reviewed` normally starts at the merge base. `changeset_from=base` records the fallback to the PR base SHA.
 - `head-moved-since-my-review` starts at the previous reviewed SHA. `author-replied-since-my-review` takes precedence when both triggers apply. An unchanged head can have `changeset_from=none` with an empty `sha..sha` range and still require a response.
 - `stacked-on-pr` comes from a declaration in the body. Pass on the supplied `verdict` and `verdict_reason`. The reviewer handles it before examining code.
+
+### Contributor scores and review timing
+
+Every Phase 1 entry reports `author` (both JSON and text) and `author_last_action_at`. Generate the contributor score table for the repository before dispatch:
+
+```bash
+python3 "$skill_dir/scripts/score_contributors.py" --repo "$repo" --format json
+```
+
+The script scores authors of PRs created in the last 30 days: `+1` for a merged PR; `-1` for not promptly responding to a maintainer request to fix CI or conflicts (`--response-days` default 7, including PRs closed for unresolved conflicts/CI and stale open conflicts); `-1` for opening a duplicate PR for an issue that already had a smaller-numbered linked PR; and `-1` for each PR on a UTC day when the author opened more than 5 PRs. It is cached for one week; pass `--refresh` to recompute from GitHub. The JSON includes `scores` (author → score) and per-contributor evidence.
+
+When deciding review timing in §2: if the author's score is negative and `author_last_action_at` is within 3 days of now, do **not** dispatch a reviewer for that PR this round. Leave it for a fresh screen after 3 days have passed since the author's last action. Dispatch normally when the score is non-negative, unknown, or `author_last_action_at` is older than 3 days. If the score table cannot be generated, proceed with normal dispatch and report the error.
 
 ## 2. Dispatch one reviewer per Phase 1 PR — then let go
 
@@ -250,12 +296,12 @@ A current session has a `dispatch.txt` SHA matching the successful Phase 1 entry
 ## 4. Merge reminders — screen Phase 2 once, here
 
 ```bash
-python3 "$skill_dir/scripts/screen_prs.py" --phase 2 --format json
+python3 "$skill_dir/scripts/screen_merge_ready_prs.py" --format json
 ```
 
 Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
 
-Both phases skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
+Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
 
 ## Final response
 
