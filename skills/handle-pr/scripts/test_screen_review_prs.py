@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Decision-matrix tests for screen_review_prs.py. No network, no gh calls.
+
+    python3 scripts/test_screen_review_prs.py
+"""
+
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import screen_common as common  # noqa: E402
+import screen_review_prs as p1  # noqa: E402
+
+ME = "me"
+
+
+def pr(**kw):
+    data = {
+        "number": 1,
+        "title": "t",
+        "html_url": "https://github.com/o/r/pull/1",
+        "state": "open",
+        "draft": False,
+        "merged_at": None,
+        "mergeable": True,
+        "mergeable_state": "clean",
+        "labels": [{"name": "ci"}],
+        "requested_reviewers": [],
+        "user": {"login": "author"},
+        "head": {"sha": "h1"},
+        "base": {"ref": "main", "sha": "b1"},
+    }
+    data.update(kw)
+    return data
+
+
+def review(login, state, sha="h1", at="2026-01-01T00:00:00Z", body=""):
+    return {
+        "user": {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"},
+        "state": state,
+        "commit_id": sha,
+        "submitted_at": at,
+        "body": body,
+        "html_url": "rv",
+        "id": 1,
+    }
+
+
+def comment(login, at, body="hi"):
+    return {"user": {"login": login}, "created_at": at, "body": body, "html_url": "c", "path": "f.go"}
+
+
+def commit(login, at):
+    return {
+        "author": {"login": login},
+        "commit": {"author": {"date": at}, "committer": {"date": at}},
+    }
+
+
+def run(status="completed", conclusion="success", name="ci", started="2026-01-01T00:00:00Z"):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "started_at": started,
+        "app": {"slug": "github-actions"},
+        "details_url": "d",
+        "id": 1,
+    }
+
+
+class Stub:
+    def __init__(self, pr_data, reviews, runs=None, statuses=None,
+                 issue_comments=None, inline_comments=None, commits=None):
+        self.pr_data = pr_data
+        self.reviews = reviews
+        self.runs = [run()] if runs is None else runs
+        self.statuses = statuses or []
+        self.issue_comments = issue_comments or []
+        self.inline_comments = inline_comments or []
+        self.commits = commits or []
+
+    def api(self, path, paginate=False):
+        if "/reviews" in path:
+            return self.reviews
+        if "/issues/" in path and path.endswith("/comments"):
+            return self.issue_comments
+        if path.endswith("/comments"):
+            return self.inline_comments
+        if "check-runs" in path:
+            return self.runs
+        if path.endswith("/status"):
+            return {"statuses": self.statuses}
+        if "/commits" in path:
+            return self.commits
+        return self.pr_data
+
+
+results = []
+
+
+def check(name, pr_data, reviews, expect, expect_reason=None,
+          expect_changeset=None, expect_comments=None, expect_author_last_action=None,
+          merge_base="mb1", **kw):
+    ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
+    common.api = Stub(pr_data, reviews, **kw).api
+    common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: merge_base
+    entry, _reason = p1.screen_pr("o/r", 1, ME, ignore)
+    ok = bool(entry) == expect
+    if ok and expect_reason is not None:
+        ok = bool(entry) and entry["reason"] == expect_reason
+    if ok and expect_changeset is not None:
+        ok = bool(entry) and entry.get("changeset") == expect_changeset
+    if ok and expect_comments is not None:
+        ok = bool(entry) and len(entry.get("unreviewed_comments") or []) == expect_comments
+    if ok and expect_author_last_action is not None:
+        ok = bool(entry) and entry.get("author_last_action_at") == expect_author_last_action
+    if ok and entry:
+        ok = entry.get("author") == "author"
+    detail = "" if ok else (
+        f"  (got p1={bool(entry)} reason={(entry or {}).get('reason')}"
+        f" changeset={(entry or {}).get('changeset')}"
+        f" author={(entry or {}).get('author')}"
+        f" last_action={(entry or {}).get('author_last_action_at')})"
+    )
+    print(("PASS " if ok else "FAIL ") + name + detail)
+    results.append(ok)
+
+
+# --- Phase 1 triggers: never-reviewed, or the author speaking after my review -
+# Only the author is collected, always — there is no mode that widens it.
+check("never-reviewed (requested)",
+      pr(requested_reviewers=[{"login": ME}]), [], True, "never-reviewed",
+      expect_changeset="mb1..h1")
+# A never-reviewed PR has no review of mine to bound the conversation, so every
+# thing the author said is still pending for this reviewer. Another reviewer's
+# review is not the author speaking and does not arrive.
+check("never-reviewed still returns the author's comments",
+      pr(requested_reviewers=[{"login": ME}]), [review("other", "COMMENTED")],
+      True, "never-reviewed", expect_changeset="mb1..h1", expect_comments=1,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "please also handle X")])
+check("never-reviewed excludes my own comments",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed", expect_comments=0,
+      issue_comments=[comment(ME, "2026-02-01T00:00:00Z", "my note")])
+check("author comment after my review",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], True,
+      "author-replied-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "any note")])
+check("author inline comment after my review",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED")], True,
+      "author-replied-since-my-review",
+      inline_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("author review after mine",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED"), review("author", "COMMENTED", at="2026-02-01T00:00:00Z")],
+      True, "author-replied-since-my-review")
+# Only the author can act on my finding, so another reviewer, a maintainer or a
+# bot talking leaves the PR exactly as reviewable as it was: no re-review.
+check("another reviewer's comment alone does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False,
+      issue_comments=[comment("other", "2026-02-01T00:00:00Z", "LGTM")])
+check("another human review after mine does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED"), review("other", "CHANGES_REQUESTED", at="2026-02-01T00:00:00Z")],
+      False)
+check("bot comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False,
+      issue_comments=[comment("coderabbitai[bot]", "2026-02-01T00:00:00Z", "walkthrough")])
+check("maintainer comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")], False,
+      issue_comments=[comment("maintainer", "2026-02-01T00:00:00Z", "looks fine to me")])
+check("mixed: author reply among others re-triggers on the author only",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_comments=1,
+      issue_comments=[comment("other", "2026-02-01T00:00:00Z", "LGTM"),
+                      comment("author", "2026-02-02T00:00:00Z", "scoped to follow-up")])
+check("comment before my review -> skip",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED", at="2026-03-01T00:00:00Z")], False,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("my own later comment does not re-trigger",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED")], False,
+      issue_comments=[comment(ME, "2026-02-01T00:00:00Z")])
+check("head moved, nobody spoke -> re-review the delta",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
+      True, "head-moved-since-my-review",
+      expect_changeset="old..h1")
+check("changeset falls back to base..head when no merge base",
+      pr(requested_reviewers=[{"login": ME}]), [], True, "never-reviewed",
+      expect_changeset="b1..h1", merge_base=None)
+check("author reply after my review carries the delta too",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "COMMENTED", sha="prev")],
+      True, "author-replied-since-my-review",
+      expect_changeset="prev..h1",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("head moved + author reply -> reply reason wins (replies lead the delta)",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
+      True, "author-replied-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")])
+check("head unchanged, nobody spoke -> skip",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")], False)
+
+# --- WIP title is skipped like a draft ---------------------------------------
+check("WIP title is skipped like a draft",
+      pr(title="WIP refactor(ingestion): consolidate helpers", requested_reviewers=[{"login": ME}]),
+      [], False)
+check("wip title stays skipped after author reply",
+      pr(title="wip: still drafting", requested_reviewers=[{"login": ME}]),
+      [review(ME, "COMMENTED")], False,
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "ready")])
+check("title with wip inside a word is not WIP",
+      pr(title="swipe gesture support", requested_reviewers=[{"login": ME}]),
+      [review(ME, "APPROVED")], True, "author-replied-since-my-review",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "done")])
+
+# --- Stacked PRs: refused on the body, never merged --------------------------
+check("stacked-on is emitted as a block",
+      pr(requested_reviewers=[{"login": ME}],
+         body="**Stacked on #20856.** The diff includes the search tools."),
+      [], True, "stacked-on-pr", expect_changeset="mb1..h1")
+check("stacked on the line before the summary is detected",
+      pr(requested_reviewers=[{"login": ME}],
+         body="Stacked on #1.\n\n### Summary\n\nAdds the tool."),
+      [], True, "stacked-on-pr")
+check("stacked at the end of a sentence is detected",
+      pr(requested_reviewers=[{"login": ME}],
+         body="This work is stacked on #12 and needs it first."),
+      [], True, "stacked-on-pr")
+check("stacked on top of is detected",
+      pr(requested_reviewers=[{"login": ME}], body="stacked on top of #7"),
+      [], True, "stacked-on-pr")
+check("stacked-on already blocked on this head -> skip",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "CHANGES_REQUESTED")], False)
+check("stacked-on approved on this head is still blocked",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "APPROVED")], True, "stacked-on-pr")
+check("stacked-on with a moved head -> block again",
+      pr(requested_reviewers=[{"login": ME}], body="Stacked on #20856."),
+      [review(ME, "CHANGES_REQUESTED", sha="old")], True, "stacked-on-pr")
+check("stacked mentioned in a comment does not block",
+      pr(requested_reviewers=[{"login": ME}], body="Adds the tool."),
+      [], True, "never-reviewed",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z", "this was stacked on #20856")])
+
+# --- Skips / CI gates --------------------------------------------------------
+check("skip draft", pr(draft=True), [review(ME, "APPROVED")], False)
+check("skip conflict", pr(mergeable=False, mergeable_state="dirty"), [], False)
+check("skip merged", pr(state="closed", merged_at="2026-01-01T00:00:00Z"), [], False)
+check("failing check blocks review", pr(), [], False,
+      runs=[run(conclusion="failure")])
+# Phase 1 reviews the diff, so a run still in flight does not hold it back.
+check("pending check does not block review",
+      pr(requested_reviewers=[{"login": ME}]), [], True, "never-reviewed")
+check("pending check still emits changeset",
+      pr(requested_reviewers=[{"login": ME}]), [], True, "never-reviewed",
+      expect_changeset="mb1..h1",
+      runs=[run(status="in_progress", conclusion=None)])
+check("legacy status failure blocks",
+      pr(), [review(ME, "APPROVED")], False,
+      statuses=[{"context": "buildkite", "state": "failure", "updated_at": "2026-01-02T00:00:00Z"}])
+
+check("author last action takes the latest author commit/comment",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed",
+      issue_comments=[comment("author", "2026-02-01T00:00:00Z")],
+      commits=[commit("author", "2026-02-03T00:00:00Z")],
+      expect_author_last_action="2026-02-03T00:00:00Z")
+check("another user's commit does not count as author action",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed",
+      commits=[commit("other", "2026-02-03T00:00:00Z")],
+      expect_author_last_action=None)
+
+# Phase 1 text output reports the author and its last action so the
+# orchestrator can apply the contributor-score deferral rule.
+_ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
+common.api = Stub(pr(requested_reviewers=[{"login": ME}]), []).api
+common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
+_entry, _ = p1.screen_pr("o/r", 1, ME, _ignore)
+_text = p1.render_text({"repo": "o/r", "user": ME, "generated_at": "t", "prs": [_entry]})
+_render_ok = "author @author" in _text and "last-author-action" in _text
+print(("PASS " if _render_ok else "FAIL ") + "Phase 1 text reports author and last action")
+results.append(_render_ok)
+
+print(f"\n{sum(results)}/{len(results)} passed")
+sys.exit(0 if all(results) else 1)

@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""Shared helpers for the handle-pr PR screening scripts.
+
+The repository comes from the current working directory (its `upstream` remote,
+else `origin`) and the account from the authenticated `gh` session, so the
+scripts are always pointed at the repo you are standing in. Run them from
+inside the clone. Only `gh` (authenticated) and the Python standard library are
+needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+DEFAULT_JOBS = int(os.environ.get("JOBS", "8"))
+
+# Check-run conclusions. Anything not in OK_CONCLUSIONS blocks; `stale` means
+# the run was superseded and must not be read as a failure.
+OK_CONCLUSIONS = {"success", "neutral", "skipped", "stale"}
+# Legacy commit-status states (StatusContext entries).
+OK_STATUS_STATES = {"success"}
+PENDING_STATUS_STATES = {"pending", "expected"}
+
+# A check name is only a gate when its latest run for the head failed. Older
+# runs of the same (app, name) are reported as superseded, never as failures.
+DEFAULT_IGNORE_CHECK = r"(?i)coderabbit"
+
+# A work-in-progress PR is never a merge reminder, even if it is approved: the
+# title says the author has not finished. Matched as a word so titles that merely
+# contain the letters (e.g. "swipe") are not swept in.
+WIP_TITLE = re.compile(r"(?i)\bwip\b")
+
+# A PR that declares itself stacked on another PR carries that PR's diff. It is
+# never merge-ready (merging it lands two PRs at once) and it is not reviewed as
+# code: the declared dependency is a structural refusal, decided by the PR body
+# so the verdict does not depend on how the diff looks. Matched on the body only
+# -- a comment saying "stacked on #n" describes history, not this PR's shape.
+STACKED_ON = re.compile(
+    r"(?i)\bstacked\s+(?:on\s+top\s+of|atop|on|above)\s*:?\s*#(\d+)"
+)
+
+MAX_COMMENTS = 40
+MAX_BODY_CHARS = 2000
+
+
+def die(message: str) -> "NoReturn":
+    print(f"screen: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def gh(args: list[str], timeout: int = 120) -> str:
+    # GitHub intermittently returns 5xx on the commit status / check-runs
+    # endpoints. One transient failure must not abort the whole deterministic
+    # screen, so retry only server errors; real errors still die immediately.
+    transient_5xx = re.compile(r"HTTP [5][0-9][0-9]")
+    attempts = 0
+    while True:
+        try:
+            proc = subprocess.run(
+                ["gh", *args], capture_output=True, text=True, timeout=timeout
+            )
+        except FileNotFoundError:
+            die("gh CLI not found on PATH")
+        except subprocess.TimeoutExpired:
+            die(f"`gh {' '.join(args)}` timed out")
+        if proc.returncode == 0:
+            return proc.stdout
+        err = proc.stderr.strip()
+        if attempts < 5 and transient_5xx.search(err):
+            attempts += 1
+            time.sleep(attempts)
+            continue
+        die(f"`gh {' '.join(args)}` failed: {err}")
+
+
+def git(args: list[str], timeout: int = 120) -> str | None:
+    """Run git in the current working copy. None means "could not answer" — a
+    screening failure here degrades the changeset, it never aborts the run."""
+    try:
+        proc = subprocess.run(
+            ["git", *args], capture_output=True, text=True, timeout=timeout
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def default_resolve_merge_base(number: int, base_ref: str, base_sha: str, head_sha: str) -> str | None:
+    """merge-base(base, head) in the working copy, fetching the two refs if needed.
+
+    Screening runs inside the clone, so both commits are usually already local.
+    When they are not, fetch the same two refs a reviewer worktree would and
+    retry once. Returns None when the merge base cannot be established.
+    """
+    found = git(["merge-base", base_sha, head_sha])
+    if found:
+        return found
+    git(["fetch", "--no-tags", "upstream", f"+refs/pull/{number}/head:refs/remotes/upstream/pr/{number}"], timeout=300)
+    if base_ref:
+        git(["fetch", "--no-tags", "upstream", f"+refs/heads/{base_ref}:refs/remotes/upstream/{base_ref}"], timeout=300)
+    return git(["merge-base", base_sha, head_sha])
+
+
+resolve_merge_base = default_resolve_merge_base
+
+
+def changeset(number: int, base_ref: str, base_sha: str, head_sha: str, last_reviewed_sha: str | None) -> tuple[str, str]:
+    """The exact range the reviewer must read, as `<from>..<to>`.
+
+    Never left to the orchestrator to derive: a hand-built range is how a
+    review drifts onto code the PR did not touch.
+
+    - I reviewed this head already -> only the delta since that review.
+    - I reviewed an older head -> that review's SHA up to the new head.
+    - I never reviewed it -> merge-base(base, head)..head, so commits that only
+      landed on the base branch are excluded. If the merge base cannot be
+      resolved, fall back to base..head and say so via the second return value.
+    """
+    if last_reviewed_sha:
+        if last_reviewed_sha == head_sha:
+            return f"{head_sha}..{head_sha}", "none"
+        return f"{last_reviewed_sha}..{head_sha}", "previous-review"
+    start = resolve_merge_base(number, base_ref, base_sha, head_sha)
+    if start:
+        return f"{start}..{head_sha}", "merge-base"
+    return f"{base_sha}..{head_sha}", "base"
+
+
+def _page_items(page) -> list:
+    if isinstance(page, list):
+        return page
+    if isinstance(page, dict):
+        for key in ("items", "check_runs", "statuses"):
+            if isinstance(page.get(key), list):
+                return page[key]
+    return []
+
+
+def api(path: str, paginate: bool = False):
+    """GET a REST path. With paginate=True every page is flattened into one list."""
+    out = gh(["api", path, *(["--paginate", "--slurp"] if paginate else [])])
+    data = json.loads(out) if out.strip() else None
+    if not paginate:
+        return data
+    flat: list = []
+    for page in data or []:
+        flat.extend(_page_items(page))
+    return flat
+
+
+def resolve_repo() -> str:
+    """OWNER/REPO of the repo this working directory tracks.
+
+    `upstream` is preferred, because this loop reviews the upstream project, not
+    the fork you happen to have checked out; `origin` is the fallback for a clone
+    that has no upstream of its own. The name is taken from the remote URL, never
+    from the directory name — the directory may be renamed (e.g. `ragflow3`).
+    """
+    for remote in ("upstream", "origin"):
+        proc = subprocess.run(
+            ["git", "remote", "get-url", remote],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            url = proc.stdout.strip()
+            if not url:
+                continue
+            # https://github.com/o/r.git | git@github.com:o/r.git | ssh://git@github.com/o/r.git
+            match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+            if match:
+                return f"{match.group(1)}/{match.group(2)}"
+            die(f"remote {remote!r} is not a github.com URL: {url!r}")
+    die("no upstream or origin remote here; run from inside the repo clone")
+
+
+def resolve_user() -> str:
+    login = gh(["api", "user", "--jq", ".login"]).strip()
+    if not login:
+        die("could not resolve the authenticated user; check `gh auth status`")
+    return login
+
+
+# Structured fields pulled per candidate so obvious drafts/conflicts can be
+# dropped without a per-PR round-trip; the authoritative re-read still happens
+# for anything that survives this filter.
+LIST_JSON = "number,title,url,headRefOid,isDraft,mergeable,labels,reviewRequests"
+
+
+def candidate_records(repo: str, me: str) -> dict[int, dict]:
+    """Union of `review-requested:me` and `reviewed-by:me`, deduplicated by number.
+
+    Uses `gh pr list --search`, which applies the qualifier server-side and
+    returns structured fields. `gh pr list` is capped by `--limit` and does not
+    paginate — the repo-wide pitfall of missing low-numbered PRs — but that only
+    applies when enumerating *all* open PRs; a reviewer-filtered set is small and
+    bounded, so a generous limit cannot truncate it. Anything that survives here
+    is still re-read from REST before it can be emitted.
+    """
+    records: dict[int, dict] = {}
+    for qualifier in (f"review-requested:{me}", f"reviewed-by:{me}"):
+        out = gh(
+            [
+                "pr", "list", "--repo", repo, "--state", "open",
+                "--search", qualifier, "--limit", "500", "--json", LIST_JSON,
+            ]
+        )
+        for pr in json.loads(out or "[]"):
+            number = pr.get("number")
+            if isinstance(number, int):
+                records.setdefault(number, pr)
+    return records
+
+
+def _run_order(run: dict) -> tuple:
+    return (run.get("started_at") or "", run.get("completed_at") or "", run.get("id") or 0)
+
+
+def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
+    """Latest check run per (app, name) plus legacy status contexts.
+
+    GitHub keeps every attempt of a re-run check on the commit, so a failure
+    that a newer run of the same workflow already superseded is still in the
+    payload. Grouping by (app, name) and keeping the newest run is what makes
+    the verdict deterministic.
+    """
+    runs = api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100", paginate=True)
+    latest: dict[tuple, dict] = {}
+    attempts: dict[tuple, int] = {}
+    for run in runs:
+        name = run.get("name") or ""
+        if not name or ignore_re.search(name):
+            continue
+        key = ((run.get("app") or {}).get("slug") or "", name)
+        attempts[key] = attempts.get(key, 0) + 1
+        if key not in latest or _run_order(run) >= _run_order(latest[key]):
+            latest[key] = run
+
+    status = api(f"repos/{repo}/commits/{sha}/status") or {}
+    for entry in status.get("statuses") or []:
+        name = entry.get("context") or ""
+        if not name or ignore_re.search(name):
+            continue
+        key = ("status-context", name)
+        attempts[key] = attempts.get(key, 0) + 1
+        current = latest.get(key)
+        if current is None or (entry.get("updated_at") or "") >= (
+            current.get("updated_at") or ""
+        ):
+            latest[key] = entry
+
+    passed, failed, pending = [], [], []
+    for key, item in latest.items():
+        name = key[1]
+        if key[0] == "status-context":
+            state = (item.get("state") or "").lower()
+            verdict = (
+                "passed"
+                if state in OK_STATUS_STATES
+                else "pending"
+                if state in PENDING_STATUS_STATES
+                else "failed"
+            )
+            conclusion = state
+        else:
+            verdict = (
+                "pending"
+                if (item.get("status") or "") != "completed"
+                else "passed"
+                if item.get("conclusion") in OK_CONCLUSIONS
+                else "failed"
+            )
+            conclusion = item.get("conclusion") or item.get("status") or ""
+        bucket = {"passed": passed, "failed": failed, "pending": pending}[verdict]
+        record = {
+            "name": name,
+            "conclusion": conclusion,
+            "url": item.get("details_url") or item.get("target_url") or "",
+        }
+        if attempts.get(key, 1) > 1:
+            record["superseded_runs"] = attempts[key] - 1
+        bucket.append(record)
+
+    return {
+        "total": len(passed) + len(failed) + len(pending),
+        "passed": passed,
+        "failed": failed,
+        "pending": pending,
+    }
+
+
+def author_replies_since(
+    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict], author: str
+) -> list[dict]:
+    """What the PR author said after my last review — issue comments, inline
+    review comments, and the author's own review. Returned raw; the LLM judges
+    whether the reply settles my finding.
+
+    Only the author is collected, always: the author is the one participant who
+    can act on a review finding, so a maintainer, another reviewer or a bot
+    talking leaves the PR exactly as reviewable as it was. That is a rule of the
+    screen, not a knob — a round that also collected outside voices re-opens PRs
+    whose author has said nothing and never closes them."""
+    events: list[dict] = []
+    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+        if (comment.get("created_at") or "") > my_last_at:
+            events.append(
+                {
+                    "kind": "issue-comment",
+                    "author": (comment.get("user") or {}).get("login") or "",
+                    "at": comment.get("created_at") or "",
+                    "url": comment.get("html_url") or "",
+                    "body": comment.get("body") or "",
+                }
+            )
+    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+        if (comment.get("created_at") or "") > my_last_at:
+            events.append(
+                {
+                    "kind": "inline-comment",
+                    "author": (comment.get("user") or {}).get("login") or "",
+                    "at": comment.get("created_at") or "",
+                    "url": comment.get("html_url") or "",
+                    "path": comment.get("path") or "",
+                    "body": comment.get("body") or "",
+                }
+            )
+    for review in reviews:
+        if (review.get("submitted_at") or "") > my_last_at:
+            events.append(
+                {
+                    "kind": "review",
+                    "author": (review.get("user") or {}).get("login") or "",
+                    "state": (review.get("state") or "").upper(),
+                    "at": review.get("submitted_at") or "",
+                    "url": review.get("html_url") or "",
+                    "body": review.get("body") or "",
+                }
+            )
+
+    events = [e for e in events if e["author"] == author and e["author"] != me]
+    events.sort(key=lambda e: e["at"])
+    for event in events[:MAX_COMMENTS]:
+        if len(event["body"]) > MAX_BODY_CHARS:
+            event["body"] = event["body"][:MAX_BODY_CHARS] + "…"
+    return events[:MAX_COMMENTS]
+
+
+def author_last_action(
+    repo: str, number: int, author: str, reviews: list[dict]
+) -> str | None:
+    """Latest timestamp of an action by the PR author on this PR.
+
+    Actions include the author's reviews, issue comments, inline review
+    comments, and commits. Used by the orchestrator to defer reviews of
+    negative-score contributors until 3 days after their last action. Returns
+    None when no timestamp is available.
+    """
+    latest = ""
+    for review in reviews:
+        if ((review.get("user") or {}).get("login")) == author:
+            at = review.get("submitted_at") or ""
+            if at > latest:
+                latest = at
+    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+        if ((comment.get("user") or {}).get("login")) == author:
+            at = comment.get("created_at") or ""
+            if at > latest:
+                latest = at
+    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+        if ((comment.get("user") or {}).get("login")) == author:
+            at = comment.get("created_at") or ""
+            if at > latest:
+                latest = at
+    commits = api(
+        f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True
+    )
+    if isinstance(commits, list):
+        for commit in commits:
+            if not isinstance(commit, dict):
+                continue
+            login = ((commit.get("author") or {}).get("login")) or ""
+            if login and login != author:
+                continue
+            data = commit.get("commit") or {}
+            at = (
+                ((data.get("committer") or {}).get("date"))
+                or ((data.get("author") or {}).get("date"))
+                or ""
+            )
+            if at > latest:
+                latest = at
+    return latest or None
+
+
+def fetch_pr(repo: str, number: int) -> dict:
+    pr = api(f"repos/{repo}/pulls/{number}")
+    # GitHub computes mergeability lazily; the first read can return null.
+    for _ in range(3):
+        if pr.get("mergeable") is not None:
+            break
+        time.sleep(2)
+        pr = api(f"repos/{repo}/pulls/{number}")
+    return pr
+
+
+def base_entry(pr: dict) -> dict:
+    body = pr.get("body") or ""
+    stacked = STACKED_ON.search(body)
+    return {
+        "number": pr.get("number"),
+        "title": pr.get("title") or "",
+        "url": pr.get("html_url") or "",
+        "author": (pr.get("user") or {}).get("login") or "",
+        "head_sha": ((pr.get("head") or {}).get("sha")) or "",
+        "base_ref": ((pr.get("base") or {}).get("ref")) or "",
+        "base_sha": ((pr.get("base") or {}).get("sha")) or "",
+        "labels": [label.get("name") for label in pr.get("labels") or [] if label.get("name")],
+        "stacked_on": int(stacked.group(1)) if stacked else None,
+    }
+
+
+def gate_reason(checks: dict, phase: str) -> str:
+    """CI gate per phase. A failing check always blocks. A pending check only
+    blocks Phase 2 (merge-ready): Phase 1 reviews the diff, which a run still in
+    flight cannot change, so a pending check is not a reason to skip a review."""
+    if checks["failed"]:
+        return "failing check: " + ", ".join(c["name"] for c in checks["failed"])
+    if phase == "2" and checks["pending"]:
+        return "pending check: " + ", ".join(c["name"] for c in checks["pending"])
+    return ""
+
+
+def prepare_candidate(
+    repo: str, number: int, me: str, ignore_re: "re.Pattern[str]", candidate: dict | None
+) -> tuple[dict | None, str]:
+    """Common pre-check for one candidate.
+
+    `candidate` is the row from `gh pr list`. A confirmed draft/WIP title or
+    conflict there is cheap proof, so those PRs are dropped without any further
+    call; anything else still needs the authoritative REST re-read before it can
+    be emitted.
+    """
+    if candidate is not None:
+        if candidate.get("isDraft") or WIP_TITLE.search(candidate.get("title") or ""):
+            return None, "draft or WIP in title"
+        if candidate.get("mergeable") == "CONFLICTING":
+            return None, "conflicting"
+
+    pr = fetch_pr(repo, number)
+
+    state = (pr.get("state") or "").lower()
+    if state != "open":
+        return None, f"state={state}"
+    if pr.get("merged_at"):
+        return None, "merged"
+    if pr.get("draft"):
+        return None, "draft"
+    if WIP_TITLE.search(pr.get("title") or ""):
+        return None, "WIP in title"
+    if pr.get("mergeable") is not True:
+        return None, f"mergeable={pr.get('mergeable')}/{pr.get('mergeable_state')}"
+
+    entry = base_entry(pr)
+    reviews = api(f"repos/{repo}/pulls/{number}/reviews", paginate=True)
+    mine = sorted(
+        [r for r in reviews if (r.get("user") or {}).get("login") == me],
+        key=lambda r: r.get("submitted_at") or "",
+    )
+    checks = collect_checks(repo, entry["head_sha"], ignore_re)
+    return {
+        "pr": pr,
+        "entry": entry,
+        "reviews": reviews,
+        "mine": mine,
+        "checks": checks,
+    }, ""
+
+
+def run_screen_cli(
+    *, phase: str, description: str, screen_fn, render_fn
+) -> None:
+    """Run one screening script: parse flags, screen candidates, print result."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--format", choices=("json", "text"), default="json")
+    parser.add_argument(
+        "--ignore-check",
+        default=DEFAULT_IGNORE_CHECK,
+        help="regex of check names/contexts that are not CI gates (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--jobs", type=int, default=DEFAULT_JOBS, help="concurrent PR reads (default: %(default)s)"
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="print per-PR skip reasons to stderr (never include these in user-facing output)",
+    )
+    args = parser.parse_args()
+
+    if args.jobs < 1:
+        die("--jobs must be >= 1")
+
+    repo = resolve_repo()
+    me = resolve_user()
+    ignore_re = re.compile(args.ignore_check)
+
+    records = candidate_records(repo, me)
+    numbers = sorted(records)
+    results: dict[int, tuple[dict | None, str]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = {
+            pool.submit(
+                screen_fn, repo, number, me, ignore_re, records[number]
+            ): number
+            for number in numbers
+        }
+        for future in concurrent.futures.as_completed(futures):
+            results[futures[future]] = future.result()
+
+    prs = []
+    for number in numbers:
+        entry, reason = results.get(number, (None, "no result"))
+        if args.debug and reason:
+            print(f"#{number} skipped: {reason}", file=sys.stderr)
+        if entry:
+            prs.append(entry)
+
+    result = {
+        "repo": repo,
+        "user": me,
+        "phase": phase,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "candidates": len(numbers),
+        "prs": prs,
+    }
+
+    if args.format == "text":
+        sys.stdout.write(render_fn(result))
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
