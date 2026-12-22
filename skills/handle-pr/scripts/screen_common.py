@@ -363,7 +363,7 @@ def author_last_action(
 
     Actions include the author's reviews, issue comments, inline review
     comments, and commits. Used by the orchestrator to defer reviews of
-    negative-score contributors until 3 days after their last action. Returns
+    negative-score contributors until 12 hours after their last action. Returns
     None when no timestamp is available.
     """
     latest = ""

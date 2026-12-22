@@ -2,8 +2,12 @@
 """Unit tests for score_contributors.py rules (no network)."""
 
 import datetime as dt
+import json
 import os
 import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -98,5 +102,92 @@ assert by_author(r, "alice")["score"] == 0
 stale = pr(203, mergeable="CONFLICTING", createdAt="2026-11-01T00:00:00Z")
 r = sc.compute_scores({"203": stale}, {}, MAINT, NOW, 7, 14, 5, "o/r")
 assert by_author(r, "alice")["score"] == -1
+
+# --- cache structure: PR information + contributor -> score mapping -----------
+with tempfile.TemporaryDirectory() as tmp:
+    cache_path = Path(tmp) / "scores.json"
+    now = dt.datetime(2026, 12, 21, 6, 0, tzinfo=dt.timezone.utc)
+    cutoff = now - dt.timedelta(days=30)
+    args = SimpleNamespace(
+        repo="o/r", cache=str(cache_path), cache_ttl=7 * 24 * 3600, refresh=False,
+        jobs=1, batch_size=20, response_days=7, conflict_days=14, burst_threshold=5,
+        days=30,
+    )
+    cached_pr = pr(1, merged=True, state="CLOSED", created="2026-12-20T00:00:00Z")
+    cached_scores = sc.compute_scores(
+        {"1": cached_pr}, {}, [], now, 7, 14, 5, "o/r"
+    )
+    seeded = {
+        "repo": "o/r",
+        "fetched_at": "2026-12-21T00:00:00Z",
+        "window_start": "2026-11-21T00:00:00Z",
+        "window_end": "2026-12-21T00:00:00Z",
+        "days": 30,
+        "rules": cached_scores["rules"],
+        "maintainers": [],
+        "issue_refs": {},
+        "prs": {"1": cached_pr},
+        "scores": cached_scores["scores"],
+        "contributors": cached_scores["contributors"],
+    }
+    cache_path.write_text(json.dumps(seeded))
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("fresh cache must not call GitHub fetchers")
+
+    saved = (sc.search_prs, sc.fetch_details, sc.fetch_issue_refs, sc.fetch_write_maintainers)
+    sc.search_prs = sc.fetch_details = sc.fetch_issue_refs = sc.fetch_write_maintainers = boom
+    try:
+        fresh = sc.load_or_refresh(args, cutoff, now)
+        assert fresh["scores"] == {"alice": 1}
+        assert fresh["contributors"] == cached_scores["contributors"]
+
+        # Expired score cache: completed PR 1 is reused; open PR 2 and new
+        # completed PR 3 are fetched. Only completed PRs go into the `prs` cache.
+        seeded["fetched_at"] = "2026-12-01T00:00:00Z"
+        seeded["window_start"] = "2026-11-01T00:00:00Z"
+        seeded["window_end"] = "2026-12-10T00:00:00Z"
+        seeded["scores"] = {}
+        seeded["contributors"] = []
+        cache_path.write_text(json.dumps(seeded))
+
+        def fake_search(repo, start, end):
+            calls["search"] = (start, end)
+            return {
+                1: {"number": 1},
+                2: {"number": 2},
+                3: {"number": 3},
+            }
+
+        calls = {}
+
+        def fake_details(repo, numbers, jobs, batch_size):
+            calls["details"] = list(numbers)
+            return {
+                "2": pr(2, author="bob", state="OPEN", created="2026-12-20T00:00:00Z"),
+                "3": pr(3, author="carol", state="CLOSED", created="2026-12-19T00:00:00Z"),
+            }
+
+        sc.search_prs = fake_search
+        sc.fetch_details = fake_details
+        sc.fetch_issue_refs = lambda repo, issues, jobs: {}
+        sc.fetch_write_maintainers = lambda repo: []
+        recomputed = sc.load_or_refresh(args, cutoff, now)
+        assert calls["search"] == (cutoff, now), calls
+        assert calls["details"] == [2, 3], calls
+        assert recomputed["scores"] == {"alice": 1, "bob": 0, "carol": 0}
+        cache_after = json.loads(cache_path.read_text())
+        assert set(cache_after["prs"]) == {"1", "3"}, cache_after["prs"].keys()
+        assert cache_after["scores"] == recomputed["scores"]
+        assert cache_after["contributors"] == recomputed["contributors"]
+        assert cache_after["fetched_at"] == "2026-12-21T06:00:00Z"
+        assert set(sc.cached_completed_prs({
+            "prs": {
+                "1": pr(1, state="OPEN"),
+                "2": pr(2, state="CLOSED"),
+            }
+        })) == {"2"}
+    finally:
+        (sc.search_prs, sc.fetch_details, sc.fetch_issue_refs, sc.fetch_write_maintainers) = saved
 
 print("PASS test_score_contributors")

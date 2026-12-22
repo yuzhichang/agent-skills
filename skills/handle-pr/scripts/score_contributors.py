@@ -15,7 +15,11 @@ The score is intentionally rule-based and deterministic:
 
 Only PRs created in [now - --days, now] are scored. Every PR is penalized at
 most once per rule. `gh` (authenticated) and the Python standard library are
-required. Results are cached for one week; use --refresh to recompute from GitHub.
+required. The cache has two parts: PR information and the contributor -> score
+mapping (plus the detailed result used to render the table). Only completed
+(closed or merged) PRs are stored in the PR cache. The score cache is valid for
+one week; recomputation reuses cached completed PRs and fetches open or newly
+created PRs. Pass --refresh to recompute the score cache early.
 """
 
 from __future__ import annotations
@@ -317,69 +321,209 @@ def fetch_issue_refs(repo: str, issues: list[int], jobs: int) -> dict[str, list[
     return result
 
 
-def refresh_cache(
-    repo: str,
-    cache_path: Path,
-    cutoff: dt.datetime,
-    until: dt.datetime,
-    jobs: int,
-    batch_size: int,
-) -> dict:
-    basic = search_prs(repo, cutoff, until)
-    numbers = sorted(basic)
-    print(
-        f"score_contributors: fetching details for {len(numbers)} PRs...",
-        file=sys.stderr,
-    )
-    details = fetch_details(repo, numbers, jobs, batch_size)
-    linked: set[int] = set()
-    for pr in details.values():
-        linked.update(linked_issues(pr, repo))
-    print(
-        f"score_contributors: fetching timelines for {len(linked)} linked issues...",
-        file=sys.stderr,
-    )
-    issue_refs = fetch_issue_refs(repo, sorted(linked), jobs)
-    maintainers = fetch_write_maintainers(repo)
-    cache = {
-        "repo": repo,
-        "fetched_at": iso_z(dt.datetime.now(dt.timezone.utc)),
-        "window_start": iso_z(cutoff),
-        "window_end": iso_z(until),
-        "maintainers": maintainers,
-        "details": details,
-        "issue_refs": issue_refs,
-    }
+def read_cache_file(cache_path: Path) -> dict | None:
+    if not cache_path.exists():
+        return None
+    try:
+        data = json.loads(cache_path.read_text())
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_cache_file(cache_path: Path, cache: dict) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache_path.with_suffix(cache_path.suffix + ".tmp")
     tmp.write_text(json.dumps(cache, ensure_ascii=False))
     tmp.replace(cache_path)
-    return cache
+
+
+def is_completed_pr(pr: dict) -> bool:
+    """Closed or merged PRs are immutable enough to cache; open PRs are not."""
+    if pr.get("merged") or pr.get("mergedAt"):
+        return True
+    return (pr.get("state") or "").upper() in {"CLOSED", "MERGED"}
+
+
+def cached_completed_prs(cache: dict | None) -> dict[str, dict]:
+    """Return only completed PRs from the `prs` cache part."""
+    if not isinstance(cache, dict):
+        return {}
+    raw = cache.get("prs")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(key): value
+        for key, value in raw.items()
+        if isinstance(value, dict) and is_completed_pr(value)
+    }
+
+
+def filter_prs_window(
+    prs: dict[str, dict], cutoff: dt.datetime, until: dt.datetime
+) -> dict[str, dict]:
+    result: dict[str, dict] = {}
+    minimum = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    for key, pr in prs.items():
+        created = parse_time(pr.get("createdAt")) or minimum
+        if cutoff <= created <= until:
+            result[str(key)] = pr
+    return result
+
+
+def scores_cache_usable(
+    cache: dict | None, args, cutoff: dt.datetime, until: dt.datetime
+) -> bool:
+    if not cache or cache.get("repo") != args.repo:
+        return False
+    if not isinstance(cache.get("scores"), dict):
+        return False
+    if not isinstance(cache.get("contributors"), list):
+        return False
+    if cache.get("days") != args.days:
+        return False
+    rules = cache.get("rules") or {}
+    if (
+        rules.get("response_days") != args.response_days
+        or rules.get("conflict_days") != args.conflict_days
+        or rules.get("burst_threshold") != args.burst_threshold
+    ):
+        return False
+    fetched = parse_time(cache.get("fetched_at"))
+    window_start = parse_time(cache.get("window_start"))
+    if fetched is None or window_start is None:
+        return False
+    return (
+        (until - fetched).total_seconds() <= args.cache_ttl
+        and window_start <= cutoff + dt.timedelta(seconds=1)
+    )
+
+
+def finish_result(
+    result: dict,
+    repo: str,
+    cutoff: dt.datetime,
+    until: dt.datetime,
+    pr_count: int,
+) -> dict:
+    result["repo"] = repo
+    result["window_start"] = iso_z(cutoff)
+    result["window_end"] = iso_z(until)
+    result["pr_count"] = pr_count
+    result["contributor_count"] = len(result["contributors"])
+    return result
+
+
+def cached_result(cache: dict, args) -> dict:
+    contributors = cache["contributors"]
+    return {
+        "repo": args.repo,
+        "window_start": cache.get("window_start"),
+        "window_end": cache.get("window_end"),
+        "generated_at": cache.get("fetched_at"),
+        "rules": cache.get("rules") or {},
+        "scores": cache.get("scores") or {},
+        "contributors": contributors,
+        "pr_count": sum(int(item.get("prs") or 0) for item in contributors),
+        "contributor_count": len(contributors),
+    }
+
+
+def recompute_with_cached_prs(
+    args,
+    cache_path: Path,
+    existing: dict | None,
+    cutoff: dt.datetime,
+    until: dt.datetime,
+) -> dict:
+    """Recompute scores, reusing cached completed PRs and fetching open/new PRs."""
+    repo = args.repo
+    if existing and existing.get("repo") != repo:
+        existing = None
+    completed_pool = cached_completed_prs(existing)
+
+    # Open PRs are never cached, and a PR that was open in the previous run may
+    # now be closed/merged, so the full current window listing is refreshed.
+    # Completed PR details reused from the cache are not fetched again.
+    basic = search_prs(repo, cutoff, until)
+    missing_numbers = sorted(
+        number for number in basic if str(number) not in completed_pool
+    )
+    reused_in_window = len(filter_prs_window(completed_pool, cutoff, until))
+    print(
+        f"score_contributors: reusing {reused_in_window} cached completed PRs; "
+        f"fetching {len(missing_numbers)} open/new PRs...",
+        file=sys.stderr,
+    )
+    pool = dict(completed_pool)
+    if missing_numbers:
+        pool.update(fetch_details(repo, missing_numbers, args.jobs, args.batch_size))
+    window_prs = filter_prs_window(pool, cutoff, until)
+
+    cached_issue_refs = (existing or {}).get("issue_refs")
+    if not isinstance(cached_issue_refs, dict):
+        cached_issue_refs = {}
+    linked: set[int] = set()
+    for pr in window_prs.values():
+        linked.update(linked_issues(pr, repo))
+    issue_refs: dict[str, list[dict]] = {}
+    for issue in sorted(linked):
+        if str(issue) in cached_issue_refs:
+            issue_refs[str(issue)] = cached_issue_refs[str(issue)]
+    missing_issues = sorted(issue for issue in linked if str(issue) not in issue_refs)
+    if missing_issues:
+        print(
+            f"score_contributors: fetching timelines for {len(missing_issues)} new linked issues...",
+            file=sys.stderr,
+        )
+        issue_refs.update(fetch_issue_refs(repo, missing_issues, args.jobs))
+
+    maintainers = (existing or {}).get("maintainers")
+    if not isinstance(maintainers, list) or not maintainers:
+        maintainers = fetch_write_maintainers(repo)
+
+    result = finish_result(
+        compute_scores(
+            window_prs,
+            issue_refs,
+            maintainers,
+            until,
+            args.response_days,
+            args.conflict_days,
+            args.burst_threshold,
+            repo=repo,
+        ),
+        repo,
+        cutoff,
+        until,
+        len(window_prs),
+    )
+    completed_prs = {
+        key: pr for key, pr in window_prs.items() if is_completed_pr(pr)
+    }
+    cache = {
+        "repo": repo,
+        "fetched_at": iso_z(until),
+        "window_start": iso_z(cutoff),
+        "window_end": iso_z(until),
+        "days": args.days,
+        "rules": result["rules"],
+        "maintainers": maintainers,
+        "issue_refs": issue_refs,
+        "prs": completed_prs,
+        "scores": result["scores"],
+        "contributors": result["contributors"],
+    }
+    write_cache_file(cache_path, cache)
+    return result
 
 
 def load_or_refresh(args, cutoff: dt.datetime, until: dt.datetime) -> dict:
     cache_path = Path(args.cache).expanduser() if args.cache else default_cache_path(args.repo)
-    cache = None
-    if not args.refresh and cache_path.exists():
-        try:
-            cache = json.loads(cache_path.read_text())
-        except Exception:
-            cache = None
-    if cache:
-        fetched = parse_time(cache.get("fetched_at"))
-        window_start = parse_time(cache.get("window_start"))
-        usable = (
-            cache.get("repo") == args.repo
-            and fetched is not None
-            and (until - fetched).total_seconds() <= args.cache_ttl
-            and window_start is not None
-            and window_start <= cutoff + dt.timedelta(seconds=1)
-        )
-        if usable:
-            return cache
-    return refresh_cache(
-        args.repo, cache_path, cutoff, until, args.jobs, args.batch_size
-    )
+    cache = read_cache_file(cache_path)
+    if cache and not args.refresh and scores_cache_usable(cache, args, cutoff, until):
+        return cached_result(cache, args)
+    return recompute_with_cached_prs(args, cache_path, cache, cutoff, until)
 
 
 def is_maintainer(login: str | None, association: str | None, write_set: set[str]) -> bool:
@@ -727,7 +871,11 @@ def main() -> None:
         default=DEFAULT_CACHE_TTL,
         help="cache validity in seconds (default: 1 week)",
     )
-    parser.add_argument("--refresh", action="store_true", help="ignore cached data")
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="recompute scores, reusing cached PR information",
+    )
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--format", choices=("table", "json"), default="table")
@@ -752,33 +900,7 @@ def main() -> None:
         now = now.replace(tzinfo=dt.timezone.utc)
     cutoff = now - dt.timedelta(days=args.days)
 
-    cache = load_or_refresh(args, cutoff, now)
-    details = {
-        key: pr
-        for key, pr in (cache.get("details") or {}).items()
-        if (parse_time(pr.get("createdAt")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
-        <= now
-        and (parse_time(pr.get("createdAt")) or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
-        >= cutoff
-    }
-    issue_refs = cache.get("issue_refs") or {}
-    maintainers = cache.get("maintainers") or []
-
-    result = compute_scores(
-        details,
-        issue_refs,
-        maintainers,
-        now,
-        args.response_days,
-        args.conflict_days,
-        args.burst_threshold,
-        repo=args.repo,
-    )
-    result["repo"] = args.repo
-    result["window_start"] = iso_z(cutoff)
-    result["window_end"] = iso_z(now)
-    result["pr_count"] = len(details)
-    result["contributor_count"] = len(result["contributors"])
+    result = load_or_refresh(args, cutoff, now)
 
     if args.format == "json":
         print(json.dumps(result, indent=2, ensure_ascii=False))
