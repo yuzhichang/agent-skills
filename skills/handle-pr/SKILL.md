@@ -320,6 +320,8 @@ Use one line per reviewer attempt, followed by one line per merge reminder. Incl
 2. **In flight** — current sessions and elapsed time at the snapshot. Empty text is `No reviewers running.`
 3. **Abnormal** — failed, missing or invalid summary, stale or duplicate session, launch fault or failed cleanup. State the reason, cleanup outcome and whether a new reviewer was dispatched. Record any screening error here. Empty text is `No abnormal reviewers.`
 4. **Deferred** — Phase 1 PRs not dispatched because the contributor-score rule deferred them. Use one line per PR with `[#<n>](https://github.com/<repo>/pull/<n>)`, title, head SHA, author, contributor score and `author_last_action_at`. Empty text is `No deferred PRs.`
-5. **Merge reminders** — check status for every Phase 2 result. Empty text is `No merge reminders.`
+5. **Merge reminders** — check status for every Phase 2 result. List only entries present in this round's Phase 2 screen output (`prs`); never carry over, reuse or restate reminders from earlier rounds, and do not list a PR that is merged or closed now (Phase 2 excludes closed and merged PRs, so it is not in this round's result). Empty text is `No merge reminders.`
+
+Derive every report section from this round's own outputs: review results and abnormal entries from local status files, in-flight entries from the post-dispatch snapshot, deferred entries from the current Phase 1 screen, and merge reminders only from the current Phase 2 screen. Do not repeat results or reminders from earlier rounds.
 
 When both screens succeed, Phase 1 is empty, there are no reviewer sessions, results or orphaned state and no deferred PRs, show only **Merge reminders** if any qualify. If Phase 2 is also empty, respond with exactly `No PRs reviewed this round.` In every other case, include all five sections in order.
