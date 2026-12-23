@@ -221,13 +221,13 @@ This contract overrides OCR reporting thresholds. Verify each finding against ba
 
 For example, inferring a setting to save a step is P2 when the explicit setting works. A new mode that requires cloud access despite a documented offline-only requirement is P1. A reviewer's low estimate of demand alone never justifies blocking.
 
-**Other review bots' blockers (approval gate).** Before publishing `APPROVE`, list every review thread on the PR and the inline comments authored by other review bots (for example `coderabbitai[bot]`, `copilot-pull-request-reviewer[bot]`, or any other bot account). Treat a comment as major+ when the bot labels it Major, Critical, P0, P1, High, or an equivalent blocking severity; an unlabelled comment the bot presents as blocking counts too. Every such comment's thread must be resolved on GitHub (`isResolved: true`) before approval: the issue is fixed on the current head, or the PR description, an author reply with a reason, or a maintainer-approved scope change scopes it out. A thread that is resolved only because it became outdated still requires checking the current code; if the issue is not actually resolved, treat it as unresolved. Read all pages of `reviewThreads` via GraphQL:
+**Other review bots' blockers (approval gate).** Before publishing `APPROVE`, list every review thread on the PR and the inline comments authored by other review bots (for example `coderabbitai[bot]`, `copilot-pull-request-reviewer[bot]`, or any other bot account). Treat a comment as major+ when the bot labels it Major, Critical, P0, P1, High, or an equivalent blocking severity; an unlabelled comment the bot presents as blocking counts too. Every such comment's thread must be settled before approval: either resolved on GitHub (`isResolved: true`) or deferred by the author. The issue is fixed on the current head, or the PR description, an author reply with a reason, or a maintainer-approved scope change scopes it out. A reply on that thread by the PR author or a maintainer that scopes it out or defers it (for example `out of scope of this PR`, `defer`, a follow-up, or a separately tracked issue) counts as resolved even when GitHub still shows `isResolved: false`; record the deferral in one sentence. A thread that carries only the authenticated reviewer's own out-of-scope reply is not settled by this rule and still needs a code check. A thread that is resolved only because it became outdated still requires checking the current code; if the issue is not actually resolved, treat it as unresolved. Read all pages of `reviewThreads` via GraphQL:
 
 ```bash
 gh api graphql -f query='query($owner: String!, $repo: String!, $n: Int!, $after: String) { repository(owner: $owner, name: $repo) { pullRequest(number: $n) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line comments(first: 50) { nodes { author { login } body } } } } } } }' -F owner="${repo%%/*}" -F repo="${repo##*/}" -F n="$n"
 ```
 
-If any such comment remains unresolved, do not approve: publish `REQUEST_CHANGES` when the unresolved finding is a verified blocker on the current head, otherwise publish a `COMMENT` answering the bot finding, and record `approve=no label=no incomplete=blocker:<bot finding>`. Do not add the `ci` label.
+If any such comment remains unresolved (neither resolved nor author-deferred), do not approve: publish `REQUEST_CHANGES` when the unresolved finding is a verified blocker on the current head, otherwise publish a `COMMENT` answering the bot finding, and record `approve=no label=no incomplete=blocker:<bot finding>`. Do not add the `ci` label.
 
 **Review summary**
 
@@ -245,8 +245,8 @@ For either track, hold approval for missing evidence only when a specific gap pr
 | Declared stack, or a verified blocker on the current head that the active request does not cover | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
 | Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
 | Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
-| An other review bot's major+/P1+ comment thread is unresolved | `REQUEST_CHANGES` when the finding is a verified blocker on the current head; otherwise `COMMENT` recording the unresolved bot finding | `approve=no label=no incomplete=blocker:<bot finding>` |
-| Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved, every other review bot's major+/P1+ comment thread resolved, and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
+| An other review bot's major+/P1+ comment thread is unresolved (neither resolved nor author-deferred) | `REQUEST_CHANGES` when the finding is a verified blocker on the current head; otherwise `COMMENT` recording the unresolved bot finding | `approve=no label=no incomplete=blocker:<bot finding>` |
+| Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved, every other review bot's major+/P1+ comment thread settled (resolved or author-deferred), and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
 | Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
 
 **Publish and finish**
@@ -258,7 +258,7 @@ gh api "repos/$repo/pulls/$n/reviews" -X POST \
   -f event="$event" -f commit_id="$head_sha" -F body=@review.md --jq .html_url
 ```
 
-For a review eligible for approval, confirm the PR is still open at the assigned SHA after the comment succeeds, re-read all pages of `reviewThreads` and confirm every other review bot's major+/P1+ comment thread is still resolved at this head (stop if one appeared or was reopened), then approve that SHA. Stop on any failed step or head change. A comment alone leaves the prior approval state in force.
+For a review eligible for approval, confirm the PR is still open at the assigned SHA after the comment succeeds, re-read all pages of `reviewThreads` and confirm every other review bot's major+/P1+ comment thread is still settled at this head (resolved, or carrying an author reply that scopes it out or defers it; stop if one appeared or was reopened without such a reply), then approve that SHA. Stop on any failed step or head change. A comment alone leaves the prior approval state in force.
 
 ```bash
 gh api "repos/$repo/pulls/$n/reviews" -X POST -f event=APPROVE -f commit_id="$head_sha"
