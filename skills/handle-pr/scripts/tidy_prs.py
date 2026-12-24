@@ -624,7 +624,7 @@ def main() -> int:
     # These are reported for agent judgement, not closed by the script: the
     # agent checks whether the failure is related to the PR and whether the
     # author has failed to fix it in time. The clock starts at the CI failure
-    # time (earliest completed failing check); PRs closed by rules 1-2 are
+    # time (latest completed failing check); PRs closed by rules 1-2 are
     # excluded so the same PR is not both closed and reported as a candidate.
     scheduled_close = {p["number"] for p in conflicted} | {
         pr["number"] for pr, _ in stale_changes
@@ -645,7 +645,7 @@ def main() -> int:
         if not failure_times:
             log(f"  warning: #{number} has failing CI but no completion time")
             continue
-        start = min(failure_times)
+        start = max(failure_times)
         if start > CUTOFF_7D:
             continue
         detail = details[number]
