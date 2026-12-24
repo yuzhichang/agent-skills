@@ -153,7 +153,7 @@ gh api --paginate "repos/$repo/pulls/$n/comments"
 Apply these rules in order. Once a rule determines the verdict, proceed to publication and cleanup. Otherwise complete the code review below.
 
 1. **Declared stack.** For `reason=stacked-on-pr`, publish `REQUEST_CHANGES` with the supplied `verdict_reason`. The declaration alone decides this case. Skip OCR and diff inspection. Ask for independent changes targeting the base branch.
-2. **Review count.** Count submitted reviews by the authenticated account on this PR across all pages. Match `user.login` and require a populated `submitted_at`. A `COMMENTED` review and a separate `APPROVED` review count as two records. If nine or more reviews already exist, the detached reviewer closes the PR with an explanation in place of a tenth review. Link recurring findings, explain why the work has not converged and describe an acceptable smaller design or split. Recheck the count and publication guard before closure.
+2. **Review count.** Count `CHANGES_REQUESTED` reviews submitted by the authenticated account on this PR across all pages. Match `user.login` and `state == CHANGES_REQUESTED`, and require a populated `submitted_at`. If nine or more `CHANGES_REQUESTED` reviews already exist, the detached reviewer closes the PR with an explanation in place of a tenth `CHANGES_REQUESTED` review. Link recurring findings, explain why the work has not converged and describe an acceptable smaller design or split. Recheck the count and publication guard before closure.
 
 **Classify the PR**
 
