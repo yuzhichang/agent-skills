@@ -4,6 +4,7 @@
     python3 scripts/test_screen_review_prs.py
 """
 
+import datetime as dt
 import os
 import re
 import sys
@@ -102,13 +103,17 @@ class Stub:
 results = []
 
 
+def utc(ts):
+    return dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+
+
 def check(name, pr_data, reviews, expect, expect_reason=None,
           expect_changeset=None, expect_comments=None, expect_author_last_action=None,
-          merge_base="mb1", **kw):
+          expect_deferred=None, now=None, merge_base="mb1", **kw):
     ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
     common.api = Stub(pr_data, reviews, **kw).api
     common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: merge_base
-    entry, _reason = p1.screen_pr("o/r", 1, ME, ignore)
+    entry, _reason = p1.screen_pr("o/r", 1, ME, ignore, now=now)
     ok = bool(entry) == expect
     if ok and expect_reason is not None:
         ok = bool(entry) and entry["reason"] == expect_reason
@@ -118,12 +123,15 @@ def check(name, pr_data, reviews, expect, expect_reason=None,
         ok = bool(entry) and len(entry.get("unreviewed_comments") or []) == expect_comments
     if ok and expect_author_last_action is not None:
         ok = bool(entry) and entry.get("author_last_action_at") == expect_author_last_action
+    if ok and expect_deferred is not None:
+        ok = bool(entry) and (entry.get("deferred") or None) == expect_deferred
     if ok and entry:
         ok = entry.get("author") == "author"
     detail = "" if ok else (
         f"  (got p1={bool(entry)} reason={(entry or {}).get('reason')}"
         f" changeset={(entry or {}).get('changeset')}"
         f" author={(entry or {}).get('author')}"
+        f" deferred={(entry or {}).get('deferred')}"
         f" last_action={(entry or {}).get('author_last_action_at')})"
     )
     print(("PASS " if ok else "FAIL ") + name + detail)
@@ -276,6 +284,52 @@ check("another user's commit does not count as author action",
       commits=[commit("other", "2026-02-03T00:00:00Z")],
       expect_author_last_action=None)
 
+# --- Dispatch cooldown: defer within 1 hour of my last published comment ---
+check("cooldown defers within 1 hour of my last review",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_deferred="cooldown",
+      now=utc("2026-01-01T00:30:00Z"),
+      issue_comments=[comment("author", "2026-01-01T00:10:00Z", "fixed")])
+check("cooldown allows dispatch at exactly 1 hour",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_deferred=None,
+      now=utc("2026-01-01T01:00:00Z"),
+      issue_comments=[comment("author", "2026-01-01T00:10:00Z", "fixed")])
+check("cooldown allows dispatch after more than 1 hour",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
+      True, "head-moved-since-my-review", expect_deferred=None,
+      now=utc("2026-01-01T01:01:00Z"))
+check("author @mention within cooldown allows dispatch",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_deferred=None,
+      now=utc("2026-01-01T00:30:00Z"),
+      issue_comments=[comment("author", "2026-01-01T00:10:00Z", "@me please resume")])
+check("author @mention after review but before my later comment does not count",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED", sha="old")],
+      True, "head-moved-since-my-review", expect_deferred="cooldown",
+      now=utc("2026-01-01T00:30:00Z"),
+      issue_comments=[comment("author", "2025-12-31T23:00:00Z", "@me please resume"),
+                      comment(ME, "2026-01-01T00:00:00Z", "re-review note")])
+check("mention of a longer login does not match",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_deferred="cooldown",
+      now=utc("2026-01-01T00:30:00Z"),
+      issue_comments=[comment("author", "2026-01-08T00:10:00Z", "@me2 please resume")])
+check("author inline @mention allows dispatch",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+      True, "author-replied-since-my-review", expect_deferred=None,
+      now=utc("2026-01-01T00:30:00Z"),
+      inline_comments=[comment("author", "2026-01-01T00:10:00Z", "@me done")])
+check("cooldown counts my issue comment as last published comment",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
+      True, "head-moved-since-my-review", expect_deferred="cooldown",
+      now=utc("2026-01-01T02:30:00Z"),
+      issue_comments=[comment(ME, "2026-01-01T02:00:00Z", "my note")])
+check("never-reviewed with no published comment is not in cooldown",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed", expect_deferred=None,
+      now=utc("2026-01-01T00:00:30Z"))
+
 # Phase 1 text output reports the author and its last action so the
 # orchestrator can apply the contributor-score deferral rule.
 _ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
@@ -286,6 +340,39 @@ _text = p1.render_text({"repo": "o/r", "user": ME, "generated_at": "t", "prs": [
 _render_ok = "author @author" in _text and "last-author-action" in _text
 print(("PASS " if _render_ok else "FAIL ") + "Phase 1 text reports author and last action")
 results.append(_render_ok)
+
+# --- @mention parsing and cooldown display -----------------------------------
+_mention_ok = (
+    common.mentions_user("@me hello", ME)
+    and common.mentions_user("thanks @ME!", ME)
+    and common.mentions_user("@me, please", ME)
+    and not common.mentions_user("@me2 hello", ME)
+    and not common.mentions_user("email@me.com", ME)
+    and not common.mentions_user("a@me-x", ME)
+    and not common.mentions_user("no mention", ME)
+)
+print(("PASS " if _mention_ok else "FAIL ") + "@mention parsing is exact on the login")
+results.append(_mention_ok)
+
+common.api = Stub(
+    pr(requested_reviewers=[{"login": ME}]), [review(ME, "CHANGES_REQUESTED")],
+    issue_comments=[comment("author", "2026-01-01T00:10:00Z", "fixed")],
+).api
+common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
+_deferred_entry, _ = p1.screen_pr(
+    "o/r", 1, ME, _ignore, now=utc("2026-01-01T00:30:00Z"),
+)
+_deferred_text = p1.render_text(
+    {"repo": "o/r", "user": ME, "generated_at": "t", "prs": [_deferred_entry]}
+)
+_deferred_ok = (
+    _deferred_entry.get("deferred") == "cooldown"
+    and _deferred_entry.get("last_published_at") == "2026-01-01T00:00:00Z"
+    and _deferred_entry.get("cooldown_until") == "2026-01-01T01:00:00Z"
+    and "deferred cooldown until 2026-01-01T01:00:00Z" in _deferred_text
+)
+print(("PASS " if _deferred_ok else "FAIL ") + "cooldown deferral carries last-published and until fields")
+results.append(_deferred_ok)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

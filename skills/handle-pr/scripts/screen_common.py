@@ -356,6 +356,97 @@ def author_replies_since(
     return events[:MAX_COMMENTS]
 
 
+def last_published_comment(
+    repo: str, number: int, me: str, reviews: list[dict]
+) -> str | None:
+    """Latest timestamp of a review or comment I published on this PR.
+
+    Counts my submitted reviews, issue comments, and inline review comments.
+    Used by the Phase 1 dispatch cooldown. Returns None when I have never
+    published anything here.
+    """
+    latest = ""
+    for review in reviews:
+        if ((review.get("user") or {}).get("login")) == me:
+            at = review.get("submitted_at") or ""
+            if at > latest:
+                latest = at
+    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+        if ((comment.get("user") or {}).get("login")) == me:
+            at = comment.get("created_at") or ""
+            if at > latest:
+                latest = at
+    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+        if ((comment.get("user") or {}).get("login")) == me:
+            at = comment.get("created_at") or ""
+            if at > latest:
+                latest = at
+    return latest or None
+
+
+def mentions_user(body: str, login: str) -> bool:
+    """Whether a comment body contains an explicit `@login` mention."""
+    if not body or not login:
+        return False
+    pattern = r"(?i)(?<![\w-])@%s(?![\w-])" % re.escape(login)
+    return re.search(pattern, body) is not None
+
+
+def author_mention_since(
+    repo: str, number: int, me: str, since: str, reviews: list[dict], author: str
+) -> dict | None:
+    """Earliest event by the PR author after `since` that explicitly mentions @me.
+
+    Scans the author's issue comments, inline review comments, and review
+    bodies without truncating the body (a mention far into a long reply still
+    counts). Returns None when the author has not mentioned me since `since`.
+    """
+    events: list[dict] = []
+    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+        if (comment.get("created_at") or "") > since:
+            events.append(_mention_event(
+                "issue-comment", _user_login(comment), comment.get("created_at"),
+                comment.get("html_url"), comment.get("body"),
+            ))
+    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+        if (comment.get("created_at") or "") > since:
+            events.append(_mention_event(
+                "inline-comment", _user_login(comment), comment.get("created_at"),
+                comment.get("html_url"), comment.get("body"),
+            ))
+    for review in reviews:
+        if (review.get("submitted_at") or "") > since:
+            events.append(_mention_event(
+                "review", _user_login(review), review.get("submitted_at"),
+                review.get("html_url"), review.get("body"),
+            ))
+
+    hits = [
+        e for e in events
+        if e and e["author"] == author and e["author"] != me
+        and mentions_user(e["body"], me)
+    ]
+    if not hits:
+        return None
+    hits.sort(key=lambda e: e["at"])
+    first = hits[0]
+    return {"kind": first["kind"], "at": first["at"], "url": first["url"]}
+
+
+def _user_login(item: dict) -> str:
+    return (item.get("user") or {}).get("login") or ""
+
+
+def _mention_event(kind: str, author: str, at: str | None, url: str | None, body: str | None) -> dict:
+    return {
+        "kind": kind,
+        "author": author,
+        "at": at or "",
+        "url": url or "",
+        "body": body or "",
+    }
+
+
 def author_last_action(
     repo: str, number: int, author: str, reviews: list[dict]
 ) -> str | None:
@@ -529,12 +620,16 @@ def run_screen_cli(
             results[futures[future]] = future.result()
 
     prs = []
+    deferred = []
     for number in numbers:
         entry, reason = results.get(number, (None, "no result"))
         if args.debug and reason:
             print(f"#{number} skipped: {reason}", file=sys.stderr)
         if entry:
-            prs.append(entry)
+            if entry.get("deferred"):
+                deferred.append(entry)
+            else:
+                prs.append(entry)
 
     result = {
         "repo": repo,
@@ -543,6 +638,7 @@ def run_screen_cli(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "candidates": len(numbers),
         "prs": prs,
+        "deferred": deferred,
     }
 
     if args.format == "text":

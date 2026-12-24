@@ -15,6 +15,9 @@ Selection algorithm (computed, not judged):
         to the LLM, not decided here.
       - or the PR head moved past the commit I last reviewed (`changeset` then
         starts at that SHA).
+  An emitted candidate is deferred (returned under `deferred`, not `prs`) when
+  my last published review or comment on the PR is less than 1 hour old, unless
+  the PR author explicitly @mentions me after that comment.
 
 Candidates come from `gh pr list --search` for `review-requested:me` and
 `reviewed-by:me` (qualifiers applied server-side, deduplicated by number). That
@@ -35,11 +38,15 @@ sequence. Only `gh` (authenticated) and the Python standard library are needed.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from screen_common import (
     author_last_action,
+    author_mention_since,
     author_replies_since,
     changeset,
     gate_reason,
+    last_published_comment,
     prepare_candidate,
     run_screen_cli,
 )
@@ -50,19 +57,62 @@ DESCRIPTION = (
     "else origin remote) and the account from the authenticated gh session."
 )
 
+COOLDOWN = timedelta(hours=1)
 
-def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None = None):
+
+def _parse_utc(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cooldown_deferral(
+    repo: str, number: int, me: str, author: str, reviews: list[dict], now: datetime
+) -> dict | None:
+    """Defer dispatch while my last published comment is fresh.
+
+    Dispatch is allowed once more than one hour has passed since my latest
+    published review or comment on the PR, or as soon as the author explicitly
+    @mentions me after that comment. Returns the deferral fields or None.
+    """
+    last_at = last_published_comment(repo, number, me, reviews)
+    last_dt = _parse_utc(last_at)
+    if last_dt is None:
+        return None
+    if now - last_dt >= COOLDOWN:
+        return None
+    if author_mention_since(repo, number, me, last_at, reviews, author):
+        return None
+    return {
+        "deferred": "cooldown",
+        "last_published_at": last_at,
+        "cooldown_until": _format_utc(last_dt + COOLDOWN),
+    }
+
+
+def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None = None, now: datetime | None = None):
     """Return (entry, skip_reason) for one Phase 1 candidate."""
     data, reason = prepare_candidate(repo, number, me, ignore_re, candidate)
     if not data:
         return None, reason
     return phase1_entry(
-        repo, data["pr"], data["entry"], me, data["reviews"], data["mine"], data["checks"]
+        repo, data["pr"], data["entry"], me, data["reviews"], data["mine"], data["checks"],
+        now=now,
     )
 
 
 def phase1_entry(
-    repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict
+    repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict,
+    now: datetime | None = None,
 ) -> tuple[dict | None, str]:
     reason = gate_reason(checks, "1")
     if reason:
@@ -70,6 +120,7 @@ def phase1_entry(
 
     last_action: str | None = None
     last_action_loaded = False
+    now = now or datetime.now(timezone.utc)
 
     def emit(data: dict) -> tuple[dict, str]:
         nonlocal last_action, last_action_loaded
@@ -78,7 +129,13 @@ def phase1_entry(
                 repo, pr.get("number"), entry["author"], reviews
             )
             last_action_loaded = True
-        return {**data, "author_last_action_at": last_action}, ""
+        out = {**data, "author_last_action_at": last_action}
+        deferral = cooldown_deferral(
+            repo, pr.get("number"), me, entry["author"], reviews, now
+        )
+        if deferral:
+            out.update(deferral)
+        return out, ""
 
     # A declared stack is refused before the diff is read: the verdict follows
     # from the PR body, so it cannot depend on how good the stacked code looks.
@@ -198,6 +255,11 @@ def render_text(result: dict) -> str:
             f"    author @{item.get('author') or 'unknown'}  "
             f"last-author-action {item.get('author_last_action_at') or 'unknown'}"
         )
+        if item.get("deferred"):
+            lines.append(
+                f"    deferred {item['deferred']} until {item.get('cooldown_until')}"
+                f"  last-published {item.get('last_published_at')}"
+            )
         lines.append(f"    changeset {item['changeset']}  (from {item['changeset_from']})")
         lines.append(f"    {item['url']}")
         lines.append(f"    head {item['head_sha'][:9]}  {check_line}")
