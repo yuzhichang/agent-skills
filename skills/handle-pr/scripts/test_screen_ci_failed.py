@@ -80,6 +80,16 @@ if entry:
     check("failing check is not yet marked retried", fc["run_attempt"] is None and fc["retried"] is None)
     check("failed count is reported", entry["checks"]["failed"] == 1 and entry["checks"]["passed"] == 0)
 
+# Failed checks expose when the failure completed, for downstream timing.
+entry, _ = ci.summarize_pr(
+    graphql_pr(nodes=[checkrun("tests", completed="2026-01-03T04:05:06Z")]), IGNORE)
+check("failing check records completed_at",
+      entry is not None and entry["failed_checks"][0]["completed_at"] == "2026-01-03T04:05:06Z")
+entry, _ = ci.summarize_pr(
+    graphql_pr(nodes=[status_ctx("buildkite", "FAILURE", updated="2026-01-04T00:00:00Z")]), IGNORE)
+check("legacy status failure records completed_at",
+      entry is not None and entry["failed_checks"][0]["completed_at"] == "2026-01-04T00:00:00Z")
+
 # Pending checks do not make the PR failing, and a PR with a pending check is
 # skipped even when another check already failed.
 entry, reason = ci.summarize_pr(

@@ -124,6 +124,7 @@ def _check_record(node: dict) -> dict | None:
             "verdict": verdict,
             "conclusion": conclusion or status,
             "url": node.get("detailsUrl") or "",
+            "completed_at": completed or started,
         }
     if kind == "StatusContext":
         name = node.get("context") or ""
@@ -142,6 +143,7 @@ def _check_record(node: dict) -> dict | None:
             "verdict": verdict,
             "conclusion": state,
             "url": node.get("targetUrl") or "",
+            "completed_at": updated,
         }
     return None
 
@@ -200,6 +202,7 @@ def summarize_pr(pr: dict, ignore_re: "re.Pattern[str]") -> tuple[dict | None, s
                 "url": item["url"],
                 "run_id": run_id,
                 "job_id": job_id,
+                "completed_at": item.get("completed_at") or "",
                 "run_attempt": None,
                 "retried": None,
             }

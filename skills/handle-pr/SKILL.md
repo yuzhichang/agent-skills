@@ -21,7 +21,7 @@ When the user asks to clean up stale PRs, such as `清理过时PRs` or `处理�
 python3 "$skill_dir/scripts/tidy_prs.py" --repo "$repo" --apply
 ```
 
-The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs with an active `CHANGES_REQUESTED` review whose current head has failing CI checks and no author activity for 7 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old.
+The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs whose current head has failing CI checks and no author activity since the CI failure for 7 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old.
 
 2. Screen open PRs with currently failing CI:
 

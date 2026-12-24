@@ -4,10 +4,10 @@
 Closes conflicted PRs whose author has had no comment or commit for 14 days,
 closes PRs continuously in CHANGES_REQUESTED for 7 days when the author has
 neither commented nor committed since the latest CHANGES_REQUESTED review,
-reports PRs with an active CHANGES_REQUESTED review whose current head has
-failing checks and no author activity for 7 days as candidates for agent review
-(the agent decides whether the failure is related to the PR and closes when the
-author has not fixed it), and runs GitHub's "Update with rebase" on remaining
+reports PRs whose current head has failing checks and no author activity since
+the CI failure for 7 days as candidates for agent review (the agent decides
+whether the failure is related to the PR and closes when the author has not
+fixed it), and runs GitHub's "Update with rebase" on remaining
 open PRs whose latest commit is at least 14 days old.
 
 The default mode is a dry-run; pass --apply to perform writes. `--repo
@@ -620,26 +620,41 @@ def main() -> int:
             f"author={((pr.get('author') or {}).get('login'))} {pr['title']}"
         )
 
-    # --- Rule 3 candidates: active CHANGES_REQUESTED + failing CI + inactive author
+    # --- Rule 3 candidates: failing CI + inactive author since the failure
     # These are reported for agent judgement, not closed by the script: the
     # agent checks whether the failure is related to the PR and whether the
-    # author has failed to fix it in time.
+    # author has failed to fix it in time. The clock starts at the CI failure
+    # time (earliest completed failing check); PRs closed by rules 1-2 are
+    # excluded so the same PR is not both closed and reported as a candidate.
+    scheduled_close = {p["number"] for p in conflicted} | {
+        pr["number"] for pr, _ in stale_changes
+    }
     ci_failed_candidates = []
     pr_by_number = {p["number"]: p for p in prs}
     for number, entry in sorted(failing_by_number.items()):
+        if number in scheduled_close:
+            continue
         pr = pr_by_number.get(number)
         if pr is None:
             continue
-        detail = details[number]
-        start = changes_requested_since(detail)
-        if start is None or start > CUTOFF_7D:
+        failure_times = [
+            parse_time(check["completed_at"])
+            for check in entry.get("failed_checks", [])
+            if check.get("completed_at")
+        ]
+        if not failure_times:
+            log(f"  warning: #{number} has failing CI but no completion time")
             continue
-        if author_activity_since(pr, detail, CUTOFF_7D):
+        start = min(failure_times)
+        if start > CUTOFF_7D:
+            continue
+        detail = details[number]
+        if author_activity_since(pr, detail, start):
             continue
         ci_failed_candidates.append((pr, entry, start))
     log(
-        f"\n[rule 3 candidates] active CHANGES_REQUESTED with failing CI and author "
-        f"inactive >=7d (agent review, not auto-closed): {len(ci_failed_candidates)}"
+        f"\n[rule 3 candidates] failing CI with author inactive since the failure "
+        f">=7d (agent review, not auto-closed): {len(ci_failed_candidates)}"
     )
     for pr, entry, start in ci_failed_candidates:
         failed = ",".join(check.get("name", "") for check in entry.get("failed_checks", []))
