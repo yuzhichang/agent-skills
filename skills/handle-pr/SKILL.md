@@ -97,7 +97,7 @@ state="$HOME/pr-review/$key"
 tree="$state/pr"
 ```
 
-1. Check the harness listing for `$name`, the local state directory, the job PID and live processes holding the identity. Serialize ownership changes for this key across overlapping rounds. Check ownership again before replacing state.
+1. Take the local snapshot with `python3 "$skill_dir/scripts/reviewer_session.py" status --repo-slug "$slug" --format json` and read this key's state directory, recorded unit, live owner, `dispatch.txt` head and `status.txt`. Serialize ownership changes for this key across overlapping rounds. Check ownership again before replacing state.
 2. Apply the §3 table to this key, including orphaned reviewer records. For an interrupted setup containing only a worktree, use the worktree checks below. Adoption ends dispatch for this PR. Capture the outcome of each reaped attempt for the report. Proceed to preflight only after the old owner has exited and cleanup succeeded.
 3. Before a new launch, re-read `repos/$repo/pulls/$n` and paginate `repos/$repo/pulls/$n/reviews`. Apply the **publication guard** in the Reviewer contract, including after a previous publication. Skip stale or answered assignments. A review can cover an older head or predate an author reply. Forward pending replies verbatim for the reviewer to assess.
 
@@ -120,16 +120,23 @@ For an interrupted setup, verify the worktree belongs to this checkout and has n
 
 ### Launch and verify
 
-Use a named, listable, detached OS process that survives interruption or a model switch. A subagent or task handle tied to this conversation cannot satisfy that lifetime. Consult the harness documentation for the launcher and run it from the checkout. Keep the launcher choice specific to the environment.
+Write `prompt.md` in the state directory first, then dispatch through `$skill_dir/scripts/reviewer_session.py`. It starts the reviewer as a user-level transient systemd unit (`systemd-run --user`) in its own cgroup under `app.slice`, outside the orchestrator's session/provider cgroup, with agent and UI session environment namespaces stripped. The unit runs the agent in the foreground for the whole review, so its lifetime is the reviewer's lifetime — there is no watchdog timeout. Never start the reviewer directly from the orchestrator shell: a process in the orchestrator's process tree is killed when the agent session or its provider closes, and the review is lost.
 
-- **Identity.** Supply a deterministic identity derived from `<key>-<head_sha>` whenever supported. Before launching, check `pgrep -f "<launcher> .*<identity>"` and verify the recorded PID's command. A job marked done can still have a live owner. Resolve survivors under §3 before reusing an identity or state path. If the launcher generates IDs, verify each new identity and state location before starting the next process. Let verified sessions run concurrently.
-- **Attribution.** Enumerate environment names with `env | cut -d= -f1`. Strip all exporting namespaces for agent and UI sessions, panes, tabs, windows, terminal handles, launch tokens and hook endpoints or tokens. Disable inherited hooks that would update the parent pane. Check the child's environment and any per-pane status record after launch. Keep credentials out of prompts and logs.
-- **Prompt.** After recording the old outcome, clear any stale `status.txt`. Write the screened SHA to `dispatch.txt` and save `prompt.md` before launch. Include the literal key, session name, absolute checkout, worktree and status paths, fetched target tip, `repo`, `user` and available tools. Copy the full Phase 1 entry and the Reviewer contract verbatim. Leave diff inspection to the reviewer. Omit file lists, statistics, patches and estimates of size or risk.
-- **Verification.** Record session ID, PID, state location, title, head and start time for later rounds. Verify detachment once per round with `ps -o ppid= -p "$pid"` (expected `1`). Verify unique identities and state locations across live reviewers. For a stalled launch, inspect the process tree with `pgrep -P "$pid"` for blocked children such as `npm exec` or `context7-mcp`. Stop and report confirmed launch faults under §3. Proceed after startup verification.
+- **Prompt.** Clear any stale `status.txt`, write the screened SHA to `dispatch.txt` and save `prompt.md` before launch (the script clears `status.txt` and rewrites `dispatch.txt`). Include the literal key, session name, absolute checkout, worktree, state directory (`state`) and status paths, fetched target tip, `repo`, `user` and available tools. Name `jq` and supply the trusted absolute `metrics_helper` path (`$skill_dir/scripts/review_metrics.py`) outside the PR worktree. Copy the full Phase 1 entry and the Reviewer contract verbatim. Leave diff inspection to the reviewer. Omit file lists, statistics, patches and estimates of size or risk.
+- **Dispatch.** Pass the agent available in this environment (`--agent codebuddy` or `--agent codex`); the script selects that agent's non-interactive command line, session identity and clean environment.
+
+```bash
+python3 "$skill_dir/scripts/reviewer_session.py" dispatch \
+  --agent <agent> --key "$key" --state-dir "$state" \
+  --worktree "$tree" --repo-root "$repo_root" --head-sha "$head_sha"
+```
+
+- **Verification.** The script verifies the unit is active with a live `MainPID` in its own cgroup and records `identity.json` (`unit`, `pid`, `cgroup`, `session_id`, `started`). Verify unique identities and state locations across live reviewers from the snapshot. On a failed dispatch, report the launch fault under §3 before retrying.
+- **Auto-reclaim.** When the agent exits, the launcher runs the script's `finish` step inside the unit: it captures `status.txt`, the head and the log tail into an outcome record under `$HOME/pr-review/.outcomes/`, removes this reviewer's registered worktree and state directory, so a finished reviewer is reaped without waiting for the next round. A reviewer stopped by `reap` is still cleaned by `finish` (the launcher traps TERM/INT and runs `finish` before exiting) or by `reap` itself.
 
 ### Reviewer contract
 
-Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
+Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review except for temporary jscpd stdio sessions inside the supplied helper. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
 
 **Read the discussion and check the assignment**
 
@@ -186,6 +193,27 @@ git --no-pager diff --no-ext-diff --no-textconv --no-color "$changeset" --
 
 Account for every substantive change. Include OCR delegation coverage (`total_files`, `reviewed_files`, `skipped_files`, `coverage_rate`) and reasons for skipped files. On an empty `sha..sha` range, report zero changed files and recheck the discussion and affected code. Address every substantive maintainer concern, including requests for reproduction or validation, with a link and supporting evidence or the specific observation still needed.
 
+**Policy P1 for duplication and function complexity**
+
+For a nonempty diff, invoke the helper by its literal absolute path once on the full head at `$state/pr`. On an empty diff, skip new findings and still answer replies. Rerun the scan if needed to recheck an open metric finding. The trusted helper uses local jscpd 5.4.4 with empty clone config and short-lived stdio complexity sessions in an empty workspace. Never run PR code or load its config or plugins.
+
+```bash
+"$metrics_helper" "$state"
+```
+
+Use only the `run` directory returned by this invocation. Before reading relevant source, query `metrics.jsonl` with `jq` for changed paths and open findings. Keep full reports out of context. Use the limits returned by `scripts/review_metrics.py`. It sets `over` only for strict exceedances. Equality passes. Select candidates for each relevant `path`.
+
+```bash
+jq -c --arg p "$path" 'select(.over and (.path == $p or .firstFile.name == $p or .secondFile.name == $p))' "$run/metrics.jsonl"
+```
+
+- **Function cyclomatic complexity** uses `cc > ccLimit` (default 15). Check coverage of changed functions and callbacks against all rows for their paths, regardless of file score or rank. Use `path`, `name`, `line` and `byteColumn` as a one-based UTF-8 start anchor. Trace the full body and actual control flow, including nested definitions. A body edit counts even when the declaration was untouched. Exclude unrelated functions in the same file.
+- **Pair similarity** uses `similarity > similarityLimit` (default 0.85). Use the reported ratio per structural match. Exact token matches count as 1.0. Keep jscpd's minimum clone filters. Check both `firstFile` and `secondFile` by `name` and inclusive `start` and `end` lines. Either fragment can be changed while its counterpart is unchanged.
+
+Verify the actual code and changed hunks against the authoritative `from..to` diff and base. Exclude artifacts and unrelated history. For either review track, each verified PR-related exceedance independently requires policy P1, even for intentional reuse or an unchanged or lower score. Cite file paths, the function and lines or both clone ranges, the measured value, the limit and an actionable fix. Publish `REQUEST_CHANGES` for any new blocker under the guard below.
+
+Check scan errors, warnings and `gaps.json`. Missing or unsupported analysis, including a changed function without a diagnostic, is a coverage gap. Record it explicitly in review coverage, continue with available evidence and apply the missing-evidence rule. Never infer a pass or a violation from a gap.
+
 1. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
 2. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
 3. **Check correctness and design quality.** Verify the acceptance criteria, security, data integrity, performance, failure paths, fallback behavior and resource lifetimes. Review API contracts, ownership, abstractions and extension points. Compare the change with a smaller complete solution using existing state, helpers or APIs. Trace the root cause for fixes and check invariants across callers for refactors. Account for configuration and deployment changes. Prefer regression evidence through the owning entry point.
@@ -207,16 +235,16 @@ Assess how the design delivers the stated benefit. Keep this assessment separate
 
 **Findings and verdict**
 
-This contract overrides OCR reporting thresholds. Verify each finding against base and head, cite the affected path and explain the impact. A pre-existing defect can block when the PR claims to fix it and leaves it reproducible. Omit unrelated defects and style or formatting advice.
+This contract overrides OCR reporting thresholds. Policy P1s above apply to both tracks without additional harm or severity tests. Apply the track criteria below to other findings. Verify those against base and head, cite the affected path and explain the impact. A pre-existing defect can block when the PR claims to fix it and leaves it reproducible. Omit unrelated defects and style or formatting advice.
 
-- **Bug-fix.** Report only P0/P1 code correctness findings after the policy gate. P0 covers data loss, security holes or broken core behavior. P1 requires a major correctness or contract violation with a user-visible effect. Apply the same threshold to refactors. Keep optional design and product suggestions out of this review.
-- **Feature.** Use the following levels. For every blocker, show how the implementation causes the harm or conflicts with a documented constraint and what would resolve it.
+- **Bug-fix.** Alongside policy blockers, report only P0/P1 code correctness findings. P0 covers data loss, security holes or broken core behavior. For code defects, P1 requires a major correctness or contract violation with a user-visible effect. Apply the same threshold to refactors. Keep optional design and product suggestions out of this review.
+- **Feature.** Use the following levels. For every non-policy blocker, show how the implementation causes the harm or conflicts with a documented constraint and what would resolve it.
 
 | Level | Feature review criterion | Disposition |
 |---|---|---|
 | P0 | Critical correctness, security or data integrity failure | Must fix, blocking |
 | P1 | Major correctness or architectural defect, or a design trade-off with demonstrated material risk to a supported scenario or a clear violation of an established product decision | Blocking by default. Cite the concrete consequence or decision and a viable correction |
-| P2 | Evidence-backed improvement to usability, scope or complexity | Author evaluates, non-blocking |
+| P2 | Evidence-backed improvement to usability, scope or complexity outside the policy rules | Author evaluates, non-blocking |
 | P3 | Personal preference or optional polish | Reference only, normally omit |
 
 For example, inferring a setting to save a step is P2 when the explicit setting works. A new mode that requires cloud access despite a documented offline-only requirement is P1. A reviewer's low estimate of demand alone never justifies blocking.
@@ -237,12 +265,12 @@ For either track, hold approval for missing evidence only when a specific gap pr
 
 - In a follow-up review, link each rechecked finding to its original discussion and state the evidence of resolution, the verified problem that remains, the specific evidence still needed, or the agreed scope change or deferral. A one-sentence disposition is enough for a verified fix.
 - A finding I already posted is not a new finding, and restating it is never the answer to a reply. Equivalent ways to scope it out: the PR description lists it under out of scope; the author replies with a reason deferring it out of this PR; or a maintainer approves the scope change. Any of the three closes the finding for this PR even though the code still shows the behavior. Say in one sentence that the deferral is recorded, and move to the verdict. Do not re-argue it, do not re-derive the same evidence, and do not treat "the code is unchanged" as "unresolved": a PR whose only blocker was deferred has no blocker. Never require maintainer approval when the description or the author has already scoped it out with a reason. An author's explanation that a finding predates the PR and is separately tracked in a linked issue, deferred, or not part of this PR is such a reason: verify any linked issue's scope and evidence, record the deferral in one sentence, and proceed to the verdict. Do not keep the finding blocking and do not ask for another explicit maintainer decision.
-- Once detailed review begins, finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. Cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
+- Once detailed review begins, finish the complete current-head review even after identifying a blocker. Check interactions with earlier changes still on the head, supported deployment configurations, callers and failure paths. Put all verified P0 and P1 findings in one review with any material evidence gaps. For policy P1s cite the metric evidence above. For other findings cite the before/after behavior, code, discussions and impact on existing users. Compare the previous reviewed head to the current one before attributing a finding to the latest change.
 - Explicitly withdraw a finding when evidence overturns it and reassess the verdict. A scope argument warrants checking the linked work and whether the disputed behavior is part of the supported workflow; when the author scopes out a pre-existing defect as separately tracked, deferred, or out of this PR's scope, record the deferral and proceed to the verdict instead of re-blocking on it.
 
 | Outcome | Publish | Record |
 |---|---|---|
-| Declared stack, or a verified blocker on the current head that the active request does not cover | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
+| Declared stack, or any new or uncovered blocker on this head, including either policy P1 | `REQUEST_CHANGES` | `approve=no label=no incomplete=none` |
 | Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
 | Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
 | An other review bot's major+/P1+ comment thread is unresolved (neither resolved nor author-deferred) | `REQUEST_CHANGES` when the finding is a verified blocker on the current head; otherwise `COMMENT` recording the unresolved bot finding | `approve=no label=no incomplete=blocker:<bot finding>` |
@@ -285,7 +313,13 @@ Use `published` once the review is posted or confirmed and `CLOSED` only after c
 
 ## 3. Reap every reviewer session
 
-Take **one local snapshot** after the dispatch step, even if it launched nothing. Enumerate this repository's named sessions from every round and matching `$HOME/pr-review/<key>` directories, including orphans. Use the same table for individual keys encountered in §2. Count each attempt once. Use the launcher listing, process identity, recorded PID, `dispatch.txt` and `status.txt`. Keep the sweep independent of GitHub and session logs.
+Take **one local snapshot** after the dispatch step, even if it launched nothing:
+
+```bash
+python3 "$skill_dir/scripts/reviewer_session.py" status --repo-slug "$slug" --format json
+```
+
+It enumerates every matching state directory for this repository, including orphans, and reports the recorded unit, whether the session is live, `dispatch.txt` head and `status.txt`; it also lists **unreported outcomes** (`outcomes`) — records an exited reviewer wrote after cleaning itself up. Read each outcome's `status` (and `log_tail` when the status is missing or invalid) as the attempt's result; `ack --outcome <path>` deletes an outcome record once it has been reported. Already cleaned attempts are not live sessions. Use the same table for individual keys encountered in §2. Count each attempt once. Keep the sweep independent of GitHub and session logs.
 
 A current session has a `dispatch.txt` SHA matching the successful Phase 1 entry for the same key. A different SHA is stale. Absence from a successful screen is also stale. A missing or unreadable dispatch record is **stale (unverified)**. Check the actual owner even when a job record says `done` or its listing disappeared. A live process takes precedence over a status file.
 
@@ -293,12 +327,12 @@ A current session has a `dispatch.txt` SHA matching the successful Phase 1 entry
 |---|---|---|
 | Running, current and healthy | Adopt and leave its directory and worktree alone | In flight |
 | Running with stale or unverified head, or confirmed launch fault | Stop that session, confirm exit and clean up | Abnormal with reason |
-| Exited or orphaned with matching `<n> published ...` | Capture the status and clean up | Review results |
-| Exited or orphaned with `<n> failed ...`, invalid or missing status | Capture the failure and clean up | Abnormal |
+| Exited or orphaned with matching `<n> published ...` (in `status.txt` or an outcome record) | Capture the status and clean up | Review results |
+| Exited or orphaned with `<n> failed ...`, invalid or missing status (in `status.txt` or an outcome record) | Capture the failure and clean up | Abnormal |
 
-**Confirm exit before cleanup.** For duplicate live names, keep the uniquely verified current owner. Stop the other attempts, or all duplicates if none can be identified as current. Report the duplicate fault. Protect any state or worktree still in use. Stop by exact session name or identity and wait only for that stop, with a bounded timeout. Check the launcher listing and the matching processes. If the launcher reports “session not found” but the verified process survives, terminate its PID directly and recheck. While ownership remains unresolved, report the fault and keep the occupied state intact.
+**Confirm exit before cleanup.** Stop a session with `python3 "$skill_dir/scripts/reviewer_session.py" reap --state-dir "$state" --repo-root "$repo_root"`: it stops the exact unit, falls back to terminating the recorded PID, confirms the unit and process are gone, then removes the registered worktree and the state directory and prints the captured status line and cleanup result as JSON. For duplicate live units for the same key, keep the uniquely verified current owner and reap the others (or all if none can be identified as current); report the duplicate fault. Protect any state or worktree still in use. While ownership remains unresolved, report the fault and keep the occupied state intact.
 
-**Reap local state.** Capture the title, head, status line and URL before deleting the directory. Check `git worktree list --porcelain` and remove the exact registered worktree with `git -C "$repo_root" worktree remove --force "$tree"` if still present. Remove only the matching scratch directory under `$HOME/pr-review/` after verifying its key and owner. Already absent paths count as cleaned. If cleanup fails, retain the record and report the failure for recovery. Leave published GitHub reviews intact.
+**Reap local state.** Capture the title, head, status line and URL before deleting the directory. `reap` stops a still-running unit, confirms exit, removes only the exact registered worktree for that key and only when it sits under `$HOME/pr-review/`, then deletes the matching state directory; it refuses to touch a worktree outside that root or the main checkout. If the unit runs `finish` while it stops, `reap` reports that outcome rather than duplicating it. Already absent paths count as cleaned. If cleanup fails, retain the record and report the failure for recovery. Leave published GitHub reviews intact. After reporting an outcome from `status`/`reap`, remove its record with `ack --outcome <path>`.
 
 **Retry.** While dispatching, retry an eligible failed or stale assignment through §2 after cleanup. Failures discovered in the final sweep are eligible for retry on the next fresh screen. Only after consecutive rounds establish exits without a summary for the same PR may the orchestrator take over its code review. Confirm exit, repeat preflight and use the supplied `changeset` and Reviewer contract. Keep the closure decision exclusive to a detached reviewer.
 
