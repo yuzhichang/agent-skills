@@ -40,7 +40,7 @@ sequence. Only `gh` (authenticated) and the Python standard library are needed.
 
 from __future__ import annotations
 
-from screen_common import gate_reason, prepare_candidate, run_screen_cli
+from screen_common import CE_TITLE, gate_reason, prepare_candidate, run_screen_cli
 
 DESCRIPTION = (
     "Screen GitHub PRs for Phase 2 (merge-ready): approved by me on the current "
@@ -72,6 +72,8 @@ def phase2_entry(
     """
     if entry.get("stacked_on"):
         return None, f"stacked on #{entry['stacked_on']}"
+    if CE_TITLE.search(entry.get("title") or ""):
+        return None, "CE in title"
     if "ci" not in entry["labels"]:
         return None, "missing ci label"
     if not mine:

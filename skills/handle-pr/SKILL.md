@@ -348,7 +348,7 @@ python3 "$skill_dir/scripts/screen_merge_ready_prs.py" --format json
 
 Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
 
-Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
+Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks and titles containing the word `CE`. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
 
 ## Final response
 

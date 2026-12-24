@@ -37,6 +37,10 @@ DEFAULT_IGNORE_CHECK = r"(?i)coderabbit"
 # contain the letters (e.g. "swipe") are not swept in.
 WIP_TITLE = re.compile(r"(?i)\bwip\b")
 
+# A title containing the word "CE" is never a merge reminder (Phase 2 only):
+# those PRs are tracked for review but the user does not want reminder noise.
+CE_TITLE = re.compile(r"(?i)\bce\b")
+
 # A PR that declares itself stacked on another PR carries that PR's diff. It is
 # never merge-ready (merging it lands two PRs at once) and it is not reviewed as
 # code: the declared dependency is a structural refusal, decided by the PR body
