@@ -46,6 +46,21 @@ REVIEW_CASES = {
 }
 DEAD_FORMATS = ("python", "javascript", "jsx", "typescript", "tsx", "vue", "svelte", "astro")
 TYPE2_FORMATS = (*DEAD_FORMATS, "go")
+# jscpd 5.4.4 format IDs. Filter hosts before detection so Markdown fences
+# cannot compete with real source files, then check embedded block formats.
+ADDITIONAL_CODE_FORMATS = """
+    abap actionscript ada agda antlr4 apex apl applescript aql arduino armasm asm6502
+    autohotkey autoit awk basic batch bison brainfuck bro c c-header cfscript clike clojure
+    cmake cobol coffeescript cpp cpp-header crystal csharp cypher d dart elixir elm erlang
+    factor flow fortran fsharp gcode gdscript glsl gml groovy haskell haxe hlsl ichigojam
+    icon idris inform7 io j java jolie jq julia kotlin kusto lisp livescript llvm lolcode
+    lua makefile matlab mel mizar mongodb monkey n1ql n4js nasm nim nsis objectivec ocaml
+    odin opencl openqasm oz parigp pascal perl php plsql powerquery powershell processing
+    prolog promql pure purescript q qore qsharp r racket reason rego renpy rescript ruby
+    rust sas scala scheme smali smalltalk solidity sparql sql stata swift tcl unrealscript
+    vala vbnet verilog vhdl vim visual-basic wasm wgsl wolfram xojo xquery zig
+"""
+CODE_FORMATS = (*TYPE2_FORMATS, *ADDITIONAL_CODE_FORMATS.split())
 LSP_TO_FORMAT = {"javascriptreact": "jsx", "typescriptreact": "tsx"}
 TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|testdata|fixtures?|__fixtures__|mocks?|__mocks__)/"
@@ -380,17 +395,17 @@ def scan(tree, run, *options):
     )
 
 
-def clones(tree, run, *options):
-    scan(tree, run, *options)
+def clones(tree, run, formats, *options):
+    scan(tree, run, "--format", ",".join(formats), *options)
     report = json.loads((run / "jscpd-report.json").read_bytes())
     total = report["statistics"]["total"]
     if not total["sources"] or len(report["duplicates"]) != total["clones"]:
         raise ValueError("Empty or incomplete clone scan")
-    return report["duplicates"]
+    return [pair for pair in report["duplicates"] if pair["format"] in formats]
 
 
 def pairs(tree, run):
-    for pair in clones(tree, run, f"--similarity={min(0.8, SIMILARITY_LIMIT)}"):
+    for pair in clones(tree, run, CODE_FORMATS, f"--similarity={min(0.8, SIMILARITY_LIMIT)}"):
         score = 1.0 if pair["kind"] == "exact" else pair["similarity"]
         if pair["kind"] not in ("exact", "similar") or not 0 <= score <= 1:
             raise ValueError("Invalid similarity ratio")
@@ -421,8 +436,7 @@ def renamed_pairs(tree, run, existing, changes=None):
     for pair in clones(
         tree,
         run / "type2",
-        "--format",
-        ",".join(TYPE2_FORMATS),
+        TYPE2_FORMATS,
         "--ignore-identifiers=consistent",
         "--kind",
         "renamed",

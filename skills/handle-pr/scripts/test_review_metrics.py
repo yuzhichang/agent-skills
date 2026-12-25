@@ -162,6 +162,32 @@ class ReviewMetricsTest(unittest.TestCase):
             self.assertTrue(any(row.get("name") == "unrelated" for row in rows))
 
     @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")
+    def test_clone_scans_only_compare_source_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            tree = state / "pr"
+            tree.mkdir()
+            code = (
+                "package example\nfunc calculate(x int) int {\n"
+                + "".join(f"    x += transform(x, {i})\n" for i in range(20))
+                + "    return x\n}\n"
+            )
+            for name in ("logic.go", "logic_test.go"):
+                (tree / name).write_text(code)
+            for stem in ("a", "b"):
+                (tree / f"{stem}.json").write_text(json.dumps(list(range(80)), indent=2))
+                (tree / f"{stem}.yaml").write_text("".join(f"item{i}: {i}\n" for i in range(60)))
+                (tree / f"{stem}.md").write_text("```go\n" + code + "```\n")
+                (tree / f"{stem}.html").write_text("<p>repeated content</p>\n" * 30)
+            _, rows = self.scan(state)
+            clones = [row for row in rows if "firstFile" in row]
+            self.assertTrue(any(row["kind"] == "exact" for row in clones))
+            for row in clones:
+                self.assertEqual(
+                    {side[0] for side in metrics.locations(row)}, {"logic.go", "logic_test.go"}
+                )
+
+    @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")
     def test_go_and_script_scopes_and_fresh_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

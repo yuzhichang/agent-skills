@@ -205,6 +205,8 @@ Prepare `changeset` from the screened full commit IDs (`$from..$to`) after verif
 "$metrics_helper" "$state" "$changeset"
 ```
 
+Apply exact, structural and Type-2 duplication checks only to source code, including test code. Exclude documentation, data, configuration and markup files such as Markdown, JSON, YAML and XML, including code examples embedded in them.
+
 Read `mode`, `fallbackReason`, `sections` and the per-kind instructions in `reviewCases`. Use only this run's `metrics.jsonl`. Rows appear in two consecutive sections, identified by `section`. An empty section has count zero.
 
 - `confirmed` rows are policy P1s. Report them directly without agent verification. The helper matched the diff to a function with `cc > ccLimit` (default 15) or to either side of an exact token clone (100%). Cite `matchedPath` and the function anchor and score or both clone ranges.
