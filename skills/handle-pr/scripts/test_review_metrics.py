@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Regression checks for the additional review candidates in jscpd 5.4.4."""
 
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +22,25 @@ def pair(left, right, start=1, end=15):
 
 
 class ReviewMetricsTest(unittest.TestCase):
+    def test_review_cases_distinguish_candidates_from_coverage(self):
+        rows = [
+            {"cc": 15, "over": False},
+            {"cc": 16, "over": True},
+            {"kind": "exact", "similarity": 1.0, "over": True},
+            {"kind": "similar", "similarity": 0.85, "over": False},
+            {"kind": "similar", "similarity": 0.851, "over": True},
+            {"kind": "renamed"},
+            {"kind": "dead-code"},
+        ]
+        counts = Counter()
+        output = io.StringIO()
+        self.assertEqual(metrics.write_rows(output, rows, counts), len(rows))
+        cases = [json.loads(line)["reviewCase"] for line in output.getvalue().splitlines()]
+        self.assertEqual(
+            cases, [None, "complexity", "exact", None, "similar", "renamed", "dead-code"]
+        )
+        self.assertEqual(counts, Counter(metrics.REVIEW_CASES.keys()))
+
     def test_filter_both_spans_and_preserve_unscored_candidates(self):
         candidate = pair("a.go", "b.go")
         covered = dict(pair("b.go", "a.go"), kind="exact", over=True)
@@ -53,10 +74,15 @@ class ReviewMetricsTest(unittest.TestCase):
 
             def scan():
                 result = subprocess.check_output([metrics.__file__, state], cwd=tree)
-                run = Path(json.loads(result)["run"])
+                summary = json.loads(result)
+                run = Path(summary["run"])
                 self.assertEqual(json.loads((run / "gaps.json").read_text()), [])
-                rows = (run / "metrics.jsonl").read_text().splitlines()
-                return run, list(map(json.loads, rows))
+                rows = list(map(json.loads, (run / "metrics.jsonl").read_text().splitlines()))
+                cases = Counter(row["reviewCase"] for row in rows if row["reviewCase"])
+                for kind, check in summary["reviewCases"].items():
+                    self.assertTrue(check["verify"])
+                    self.assertEqual(check["count"], cases[kind])
+                return run, rows
 
             for prefix in ("left", "right"):
                 statements = "".join(f"    x = {prefix}Step(x, {i})\n" for i in range(16))

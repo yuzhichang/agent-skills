@@ -1,5 +1,9 @@
 #!/usr/bin/python3 -I
-"""Run trusted jscpd on the full head. The reviewer checks diff attribution."""
+"""Run jscpd on the full head and explain which rows need agent verification.
+
+Each metrics.jsonl row has a reviewCase key into the summary's reviewCases.
+Null marks coverage only. The agent verifies the evidence and PR attribution.
+"""
 
 import io
 import json
@@ -7,12 +11,36 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 CC_LIMIT = 15
 SIMILARITY_LIMIT = 0.85
 TYPE2_MIN_LINES = 15
+REVIEW_CASES = {
+    "complexity": (
+        f"Function CC > {CC_LIMIT}. Trace the full body, including callbacks and nested "
+        "functions, to locate the changed logic even if the declaration is unchanged."
+    ),
+    "exact": (
+        "Exact token match (100%). Compare both ranges and verify that a changed hunk "
+        "touches either copy, including a copy of unchanged code."
+    ),
+    "similar": (
+        f"Structural similarity > {SIMILARITY_LIMIT}. Check both functions and their "
+        "control flow against the changed hunks. Rule out matching artifacts."
+    ),
+    "renamed": (
+        f"Filtered Type-2 match, at least {TYPE2_MIN_LINES} lines per side. Verify the "
+        "same substantive logic under consistent renaming. Exclude boilerplate, generated "
+        "code and data tables. No similarity score applies."
+    ),
+    "dead-code": (
+        "Potentially unused Python or JS/TS file, import, export or symbol. Trace callers, "
+        "entry points, dynamic loading and registration. Check for a removed last use "
+        "even if the target is unchanged. Confidence alone is insufficient."
+    ),
+}
 DEAD_FORMATS = ("python", "javascript", "jsx", "typescript", "tsx", "vue", "svelte", "astro")
 TYPE2_FORMATS = (*DEAD_FORMATS, "go")
 LSP_TO_FORMAT = {"javascriptreact": "jsx", "typescriptreact": "tsx"}
@@ -295,15 +323,22 @@ def dead_code(tree, run, gaps):
         }
 
 
-def collect(label, candidates, gaps, output):
+def collect(label, candidates, gaps):
     try:
-        rows = list(candidates)
+        return list(candidates)
     except SCAN_ERRORS as error:
         gaps.append(f"{label}: {error}")
         return []
+
+
+def write_rows(output, rows, case_counts):
     for row in rows:
-        print(json.dumps(row), file=output)
-    return rows
+        kind = row.get("kind", "complexity")
+        candidate = row.get("over") or kind in ("renamed", "dead-code")
+        if candidate:
+            case_counts[kind] += 1
+        print(json.dumps({**row, "reviewCase": kind if candidate else None}), file=output)
+    return len(rows)
 
 
 def main(state):
@@ -318,10 +353,11 @@ def main(state):
     workspace.mkdir()
     gaps = []
     counts = {"files": 0, "functions": 0, "pairs": 0, "renamed": 0, "deadCode": 0}
+    case_counts = Counter()
     formats = set()
     with (run / "metrics.jsonl").open("w") as output:
-        existing = collect("Clone scan", pairs(tree, run), gaps, output)
-        counts["pairs"] = len(existing)
+        existing = collect("Clone scan", pairs(tree, run), gaps)
+        counts["pairs"] = write_rows(output, existing, case_counts)
         for batch in batches(tree, gaps):
             formats.update(LSP_TO_FORMAT.get(lang, lang) for _, lang, _ in batch)
             try:
@@ -329,15 +365,14 @@ def main(state):
             except SCAN_ERRORS as error:
                 gaps.append({"error": str(error), "paths": [path for path, _, _ in batch]})
                 continue
-            for row in rows:
-                print(json.dumps(row), file=output)
-                counts["functions"] += 1
+            counts["functions"] += write_rows(output, rows, case_counts)
             counts["files"] += len(batch)
         if formats.intersection(DEAD_FORMATS):
-            counts["deadCode"] = len(collect("Dead code", dead_code(tree, run, gaps), gaps, output))
+            findings = collect("Dead code", dead_code(tree, run, gaps), gaps)
+            counts["deadCode"] = write_rows(output, findings, case_counts)
         if formats.intersection(TYPE2_FORMATS):
-            renamed = renamed_pairs(tree, run, existing)
-            counts["renamed"] = len(collect("Type-2", renamed, gaps, output))
+            renamed = collect("Type-2", renamed_pairs(tree, run, existing), gaps)
+            counts["renamed"] = write_rows(output, renamed, case_counts)
     if not counts["files"]:
         gaps.append("No supported documents analyzed for function complexity")
     (run / "gaps.json").write_text(json.dumps(gaps))
@@ -349,6 +384,16 @@ def main(state):
                 "similarityLimit": SIMILARITY_LIMIT,
                 "type2MinLines": TYPE2_MIN_LINES,
                 **counts,
+                "reviewScope": (
+                    "Counts cover the full head. Use each metrics.jsonl row's reviewCase "
+                    "to look up its check in reviewCases. Null means coverage only. Verify "
+                    "the evidence and attribution to the exact from..to diff before reporting "
+                    "P1. Recheck open findings separately. Check gaps.json for missing coverage."
+                ),
+                "reviewCases": {
+                    kind: {"count": case_counts[kind], "verify": instruction}
+                    for kind, instruction in REVIEW_CASES.items()
+                },
                 "gaps": len(gaps),
             }
         )

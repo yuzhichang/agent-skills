@@ -205,10 +205,10 @@ For a nonempty diff, invoke the supplied trusted helper once on the full head at
 "$metrics_helper" "$state"
 ```
 
-Use only the fresh `run` directory returned by this invocation. Query `metrics.jsonl` selectively before reading relevant source. Use repository-relative paths from the authoritative `from..to` diff, open findings and any targets of removed references. Keep full reports out of context.
+Use only the fresh `run` directory. Read the helper's `reviewCases` summary for full-head candidate counts and verification instructions. Each `metrics.jsonl` row's `reviewCase` selects one of those checks. A null value supplies coverage evidence only. Query candidates by repository-relative paths from the authoritative `from..to` diff, open findings and targets of removed references. Keep full reports out of context.
 
 ```bash
-jq -c --arg p "$path" 'select((.over or .kind == "renamed" or .kind == "dead-code") and (.path == $p or .firstFile.name == $p or .secondFile.name == $p))' "$run/metrics.jsonl"
+jq -c --arg p "$path" 'select(.reviewCase and (.path == $p or .firstFile.name == $p or .secondFile.name == $p))' "$run/metrics.jsonl"
 ```
 
 - **Function cyclomatic complexity** uses `cc > ccLimit` (default 15). Check coverage of changed functions and callbacks against all rows for their paths, regardless of file score or rank. Use `path`, `name`, `line` and `byteColumn` as a one-based UTF-8 start anchor. Trace the full body and actual control flow, including nested definitions. A body edit counts even when the declaration was untouched. Exclude unrelated functions in the same file.
