@@ -199,38 +199,32 @@ Account for every substantive change. Include OCR delegation coverage (`total_fi
 
 **Policy P1 for duplication, function complexity and dead code**
 
-Prepare `changeset` from the screened full commit IDs (`$from..$to`) after verifying the worktree HEAD. Pass that literal range to the trusted helper. It reads the zero-context Git diff, sends only changed head files to complexity analysis and checks clones and dead code against the full head. Never execute PR code, config or plugins.
+After verifying the worktree HEAD, pass the screened `changeset` (`$from..$to`) and `base_sha` to the trusted helper. The exact range determines which changes to review. The merge base of `base_sha` and `to` determines whether this PR introduced or worsened a finding, even when `from` is a previous review. Never execute project code, config or plugins.
 
 ```bash
-"$metrics_helper" "$state" "$changeset"
+"$metrics_helper" "$state" "$changeset" "$base_sha"
 ```
 
-Apply exact, structural and Type-2 duplication checks only to source code, including test code. Exclude documentation, data, configuration and markup files such as Markdown, JSON, YAML and XML, including code examples embedded in them.
+Use only this run's `metrics.jsonl`. Read `baseline`, `deltas`, `sections` and `gaps.json`. The helper compares changed functions and checks clones and dead code against both trees. It maps renames and shifted lines, counts unchanged or improved findings in the summary and omits them from the report. Apply clone checks only to source code. Exclude documentation, data and configuration, including Markdown code fences, JSON, YAML and XML.
 
-Read `mode`, `fallbackReason`, `sections` and the per-kind instructions in `reviewCases`. Use only this run's `metrics.jsonl`. Rows appear in two consecutive sections, identified by `section`. An empty section has count zero.
+- Report `confirmed` rows directly as policy P1s. These are new functions with `cc > ccLimit` (default 15), existing functions above that limit whose CC increased, or new or expanded exact token clones. A changed hunk on either side of a clone counts.
+- For `needsReview`, verify the change against the baseline and the assigned diff. Require a new or worsened issue before reporting P1. Exclude artifacts, unrelated history and duplicate findings. Use `matchedPath` to locate the edit, which may remove the last caller of an unchanged target.
 
-- `confirmed` rows are policy P1s. Report them directly without agent verification. The helper matched the diff to a function with `cc > ccLimit` (default 15) or to either side of an exact token clone (100%). Cite `matchedPath` and the function anchor and score or both clone ranges.
-- `needsReview` rows require the checks below. Promote a row to P1 only after verifying the evidence and attribution to the exact `from..to` diff. Exclude artifacts, unrelated history and duplicate findings.
-
-Read each section selectively by path. Keep large reports out of context.
+Query each section selectively by path. Keep large reports out of context.
 
 ```bash
 jq -c --arg p "$path" 'select(.section == "confirmed" and .matchedPath == $p)' "$run/metrics.jsonl"
 jq -c --arg p "$path" 'select(.section == "needsReview" and (.matchedPath == $p or .path == $p or .firstFile.name == $p or .secondFile.name == $p))' "$run/metrics.jsonl"
 ```
 
-For `needsReview` only, use `reviewCase` to choose the check.
+Use `reviewCase` to verify pending rows.
 
-- **Structural similarity** uses `similarity > similarityLimit` (default 0.85). Compare the actual control flow and both locations. For all clone checks, a changed hunk on either side counts, including against an unchanged counterpart.
-- **Type-2** uses a separate consistent-identifier scan for Go, Python and JS/TS variants. Each `renamed` span must cover at least `type2MinLines` (default 15). The helper excludes common test, fixture and mock paths, overlapping copies in one file and pairs already covered on both sides by an over-limit match. Verify the same substantive logic under consistent renaming. Discard boilerplate, data tables, generated code and accidental matches across unrelated declarations. These pairs have no similarity score.
-- **Dead code** applies only to Python and JS/TS variants including JSX, TSX and Vue, Svelte and Astro scripts. Exclude Go. For `dead-code` candidates verify unused files, imports, exports or symbols against real entry points and all callers. Check aliases, conditional builds, dynamic imports, framework and test registration, public APIs, stubs and examples. Trace the enclosing caller chain. Confidence alone cannot prove dead code. Check whether the diff removed the last use of an unchanged target.
-- **Uncertain attribution** applies when jscpd gives only a function start and the helper cannot locate the end or match the declaration. Trace the full body, including nested callbacks. In `full` mode a missing or unreadable changeset puts every row here. Establish PR relevance manually, including for complexity and exact matches. Withhold a code verdict if the required commits remain unavailable.
+- **Structural similarity** requires `similarity > similarityLimit` (default 0.85) and a new pair, more matched tokens or a higher similarity. Compare both functions and actual control flow. Check for shorter copies previously reported as exact.
+- **Type-2** requires new or expanded substantive duplication under consistent renaming. Compare matched tokens, with at least `type2MinLines` (default 15) per side. These pairs have no similarity score. Discard boilerplate, data tables, generated code and accidental matches across declarations. The helper filters tests, fixtures, mocks, self-overlap and pairs already covered by an over-limit match.
+- **Dead code** applies only to Python and JS/TS variants including JSX, TSX and Vue, Svelte and Astro scripts. Verify newly unused files, imports, exports or symbols against entry points, aliases, conditional builds, dynamic loading, registration, tests, stubs and public APIs. Trace removals through the caller chain. Exclude Go.
+- **Uncertain matches** require manual comparison. Check function bodies, nested callbacks, renamed or moved code and both clone ranges. In `full` mode, check `fallbackReason` and establish PR attribution manually. For `delta=unknown` or missing baseline evidence, prove a regression before blocking. Record analysis gaps, continue reviewing and apply the missing-evidence rule. Withhold a code verdict if required commits remain unavailable.
 
-On both review tracks, include all confirmed and agent-verified P1s. Existing CC and similarity limits apply even to unchanged or lower scores and intentional reuse. Cite paths, lines, the changed hunk, applicable measurements and limits, and an actionable fix. Explain the duplicated logic for Type-2 or the lost reference and checked entry points for dead code. Publish `REQUEST_CHANGES` for any new blocker under the guard below.
-
-An empty diff produces no new cases. Always recheck previous findings against the head and answer pending replies. For open findings outside this delta, inspect the original locations and use the helper without a range if a full recheck is needed.
-
-Check scan errors, warnings and `gaps.json`. A missing row alone says nothing about coverage because the helper omits non-candidates. Record failed or unsupported analysis within scope, continue with available evidence and apply the missing-evidence rule. Never infer a pass or a violation from a gap.
+On both tracks, cite the baseline SHA, old and new values or evidence of a new finding, paths, lines, thresholds and an actionable fix. Publish `REQUEST_CHANGES` for any new blocker under the publication guard. Recheck earlier findings under this policy, including on an empty diff. For findings outside the latest range, rerun with the verified merge base as `from` and inspect their locations. Withdraw earlier metric blockers when comparison shows no regression. Link and answer pending replies.
 
 1. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
 2. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.

@@ -15,6 +15,7 @@ import review_metrics as metrics
 def pair(left, right, start=1, end=15):
     return {
         "kind": "renamed",
+        "tokens": 80,
         "firstFile": {"name": left, "start": 1, "end": 15},
         "secondFile": {"name": right, "start": start, "end": end},
     }
@@ -145,10 +146,11 @@ class ReviewMetricsTest(unittest.TestCase):
 
             summary, rows = self.scan(state, f"{base}..{head}")
             self.assertEqual((summary["mode"], summary["files"]), ("diff", 2))
-            self.assertEqual([r["name"] for r in rows if "cc" in r], ["changed"])
-            self.assertEqual(next(r["section"] for r in rows if "cc" in r), "confirmed")
+            self.assertFalse(any("cc" in r for r in rows))
+            self.assertEqual(summary["deltas"]["complexity"], {"unchanged": 1})
             orphan = next(r for r in rows if r.get("name") == "old")
             self.assertEqual(orphan["section"], "needsReview")
+            self.assertEqual(orphan["delta"], "new")
             self.assertEqual((orphan["path"], orphan["matchedPath"]), ("util.ts", "index.ts"))
             self.assertTrue(all(r["matchedPath"] in (renamed.name, "index.ts") for r in rows))
 
@@ -160,6 +162,63 @@ class ReviewMetricsTest(unittest.TestCase):
             self.assertTrue(summary["fallbackReason"])
             self.assertTrue(all(row["section"] == "needsReview" for row in rows))
             self.assertTrue(any(row.get("name") == "unrelated" for row in rows))
+
+            # The next review covers only this edit, but still compares to the PR base.
+            renamed.write_text(code.replace("return -1", "if x < 0: return -3\n    return -2"))
+            (tree / "new.py").write_text(f"def added(x):\n{branches}")
+            git("add", ".")
+            git("commit", "-qm", "add a branch and a new function")
+            later = git("rev-parse", "HEAD")
+            summary, rows = self.scan(state, f"{head}..{later}", base)
+            self.assertEqual(summary["baseline"], base)
+            functions = {r["name"]: r for r in rows if "cc" in r}
+            self.assertEqual(set(functions), {"changed", "added"})
+            self.assertEqual(functions["changed"]["baseline"]["cc"], 16)
+            self.assertEqual(functions["changed"]["cc"], 17)
+            self.assertEqual(functions["changed"]["delta"], "increased")
+            self.assertEqual(functions["added"]["delta"], "new")
+            self.assertTrue(all(r["section"] == "confirmed" for r in functions.values()))
+            self.assertFalse(any(r.get("name") == "old" for r in rows))
+
+    def test_ambiguous_anchors_and_missing_baselines_require_review(self):
+        file = "callbacks.ts"
+        row = {"path": file, "line": 10, "name": "<arrow>", "byteColumn": 5, "cc": 18}
+        changes = metrics.Changes(edits={file: [(9, 4, 9, 3)]})
+        previous = {file: [dict(row, line=9, cc=16), dict(row, line=12, cc=25)]}
+        self.assertEqual(metrics.complexity_delta(row, changes, previous), "unknown")
+        sections = {
+            "confirmed": [dict(row, reviewCase="complexity", section="confirmed")],
+            "needsReview": [],
+        }
+        metrics.filter_deltas(sections)
+        self.assertFalse(sections["confirmed"])
+        self.assertEqual(sections["needsReview"][0]["delta"], "unknown")
+
+    def test_clone_growth_and_shortening_across_renames_and_kinds(self):
+        changes = metrics.Changes(old_paths={"current.go": "old.go"})
+        # An insertion shifted the two copies into the opposite path order.
+        changes.edits["current.go"] = [(2, 0, 2, 4)]
+        old = dict(pair("lib.go", "old.go"), kind="exact", similarity=1.0)
+        index = {("lib.go", "old.go"): [old]}
+        head = dict(pair("lib.go", "current.go", 5, 19), kind="exact", similarity=1.0)
+        self.assertEqual(metrics.clone_delta(head.copy(), changes, index), "unchanged")
+        self.assertEqual(metrics.clone_delta(dict(head, tokens=81), changes, index), "increased")
+        shorter = dict(head, kind="similar", tokens=35)
+        self.assertEqual(metrics.clone_delta(shorter, changes, index), "improved")
+        previous = dict(old, kind="similar", similarity=0.86)
+        self.assertEqual(
+            metrics.clone_delta(
+                dict(head, kind="similar", similarity=0.92),
+                changes,
+                {("lib.go", "old.go"): [previous]},
+            ),
+            "increased",
+        )
+        renamed = pair("lib.go", "current.go", 5, 19)
+        index = {("lib.go", "old.go"): [pair("lib.go", "old.go")]}
+        self.assertEqual(metrics.clone_delta(renamed.copy(), changes, index), "unchanged")
+        self.assertEqual(metrics.clone_delta(dict(renamed, tokens=95), changes, index), "increased")
+        self.assertEqual(metrics.clone_delta(dict(renamed, tokens=60), changes, index), "improved")
 
     @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")
     def test_clone_scans_only_compare_source_files(self):

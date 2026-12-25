@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
-"""Emit review candidates for a screened FROM..TO range, or the full head on failure.
+"""Compare screened FROM..TO candidates to the PR merge base, or FROM if omitted.
 
 metrics.jsonl lists confirmed policy P1s first, then cases needing agent review.
-Without a usable diff, every row needs attribution by the reviewer.
+Without a usable diff or baseline, the reviewer must establish the regression.
 """
 
 import ast
@@ -20,15 +20,15 @@ CC_LIMIT = 15
 SIMILARITY_LIMIT = 0.85
 TYPE2_MIN_LINES = 15
 CONFIRMED = {
-    "complexity": f"Report function CC > {CC_LIMIT} with its location, score and limit.",
-    "exact": "Report the 100% token match with both locations.",
+    "complexity": f"Report new or increased function CC > {CC_LIMIT}, including the baseline.",
+    "exact": "Report the new or expanded token match with both locations and token counts.",
 }
 REVIEW_CASES = {
     "complexity": (
         f"Function CC > {CC_LIMIT}. Establish whether the diff touches the function body, "
         "including callbacks and nested functions."
     ),
-    "exact": "Exact token match (100%). Establish whether the diff touches either copy.",
+    "exact": "Exact token match (100%). Establish whether the PR added or expanded either copy.",
     "similar": (
         f"Structural similarity > {SIMILARITY_LIMIT}. Check both functions and their "
         "control flow against the changed hunks. Rule out matching artifacts."
@@ -112,6 +112,27 @@ RUBY_FILES = [
 class Changes:
     hunks: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     removed: dict[str, str] = field(default_factory=dict)
+    old_paths: dict[str, str] = field(default_factory=dict)
+    edits: dict[str, list[tuple[int, int, int, int]]] = field(default_factory=dict)
+
+    def previous_span(self, path, start, end):
+        """Map surviving lines and replacements to their ranges in the old file."""
+        offset = 0
+        ranges = []
+        for old, deleted, new, added in self.edits.get(path, ()):
+            if new > end:
+                break
+            if start < new:
+                ranges.append((start + offset, new - 1 + offset))
+            if added and deleted and start < new + added:
+                ranges.append((old, old + deleted - 1))
+            start = max(start, new + added)
+            offset += deleted - added
+        if start <= end:
+            ranges.append((start + offset, end + offset))
+        if ranges:
+            return self.old_paths.get(path, path), ranges[0][0], ranges[-1][1]
+        return None
 
     def touches(self, path, start, end):
         return any(start <= hi and lo <= end for lo, hi in self.hunks.get(path, ()))
@@ -129,27 +150,30 @@ class Changes:
         return None
 
 
-def read_changeset(tree, changeset):
+def git(tree, *args):
+    return subprocess.check_output(
+        ["git", "--no-pager", *args], cwd=tree, stderr=subprocess.PIPE, timeout=60
+    )
+
+
+def read_changeset(tree, changeset, *, baseline=False):
     start_id, _, target = changeset.partition("..")
     if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (start_id, target)):
         raise ValueError("Expected the screened FROM..TO commit IDs")
 
-    def git(*args):
-        return subprocess.check_output(
-            ["git", "--no-pager", *args], cwd=tree, stderr=subprocess.PIPE, timeout=60
-        )
-
-    if git("rev-parse", "HEAD").strip().decode() != target:
+    if git(tree, "rev-parse", "HEAD").strip().decode() != target:
         raise ValueError("Changeset target differs from the review worktree HEAD")
     if start_id == target:
         return Changes()
     diff = git(
+        tree,
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
         "--no-relative",
-        "--find-renames",
+        # A moved file can retain only a few tests after a large deletion.
+        "--find-renames=20%" if baseline else "--find-renames",
         "--raw",
         "-z",
         "--patch",
@@ -169,15 +193,22 @@ def read_changeset(tree, changeset):
         status = next(records).split()[-1][:1]
         original = next(records).decode()
         path = next(records).decode() if status == b"R" else original
+        if status == b"R":
+            changes.old_paths[path] = original
         language = LANGUAGES.get(Path(original).suffix[1:].lower())
-        check_removed = LSP_TO_FORMAT.get(language, language) in DEAD_FORMATS
+        check_removed = not baseline and LSP_TO_FORMAT.get(language, language) in DEAD_FORMATS
         spans = []
         for hunk in re.split(rb"^@@ ", section, flags=re.MULTILINE)[1:]:
             header, _, body = hunk.partition(b"\n")
-            match = re.match(rb"-\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", header)
+            match = re.match(rb"-(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", header)
             if not match:
                 raise ValueError("Malformed diff hunk")
-            start, size = int(match[1]), int(match[2] or 1)
+            old, deleted, start, size = map(int, match.groups(b"1"))
+            if baseline:
+                # A zero-length range points to the line before the insertion/deletion.
+                changes.edits.setdefault(path, []).append(
+                    (old + (deleted == 0), deleted, start + (size == 0), size)
+                )
             # A deletion at +n,0 lies strictly between head lines n and n+1.
             spans.append((start, start + size - 1) if size else (start + 1, start))
             if check_removed:
@@ -395,17 +426,19 @@ def scan(tree, run, *options):
     )
 
 
-def clones(tree, run, formats, *options):
+def clones(tree, run, formats, *options, allow_empty=False):
     scan(tree, run, "--format", ",".join(formats), *options)
     report = json.loads((run / "jscpd-report.json").read_bytes())
     total = report["statistics"]["total"]
-    if not total["sources"] or len(report["duplicates"]) != total["clones"]:
+    if (not total["sources"] and not allow_empty) or len(report["duplicates"]) != total["clones"]:
         raise ValueError("Empty or incomplete clone scan")
     return [pair for pair in report["duplicates"] if pair["format"] in formats]
 
 
-def pairs(tree, run):
-    for pair in clones(tree, run, CODE_FORMATS, f"--similarity={min(0.8, SIMILARITY_LIMIT)}"):
+def pairs(tree, run, *, baseline=False):
+    for pair in clones(
+        tree, run, CODE_FORMATS, f"--similarity={min(0.8, SIMILARITY_LIMIT)}", allow_empty=baseline
+    ):
         score = 1.0 if pair["kind"] == "exact" else pair["similarity"]
         if pair["kind"] not in ("exact", "similar") or not 0 <= score <= 1:
             raise ValueError("Invalid similarity ratio")
@@ -414,6 +447,7 @@ def pairs(tree, run):
             "firstFile": pair["firstFile"],
             "secondFile": pair["secondFile"],
             "similarity": score,
+            "tokens": pair["tokens"],
             "over": score > SIMILARITY_LIMIT,
         }
 
@@ -425,7 +459,7 @@ def locations(pair):
     )
 
 
-def renamed_pairs(tree, run, existing, changes=None):
+def renamed_pairs(tree, run, existing, changes=None, *, baseline=False):
     # Normalization can replace exact matches. Keep the original pass authoritative.
     covered = defaultdict(list)
     for pair in existing:
@@ -440,6 +474,7 @@ def renamed_pairs(tree, run, existing, changes=None):
         "--ignore-identifiers=consistent",
         "--kind",
         "renamed",
+        allow_empty=baseline,
     ):
         if pair["kind"] != "renamed":
             raise ValueError("Unexpected Type-2 result")
@@ -453,14 +488,19 @@ def renamed_pairs(tree, run, existing, changes=None):
             for lo, hi, lo2, hi2 in covered[a, b]
         ):
             continue
-        yield {"kind": "renamed", "firstFile": pair["firstFile"], "secondFile": pair["secondFile"]}
+        yield {
+            "kind": "renamed",
+            "firstFile": pair["firstFile"],
+            "secondFile": pair["secondFile"],
+            "tokens": pair["tokens"],
+        }
 
 
-def dead_code(tree, run, gaps):
+def dead_code(tree, run, gaps, *, baseline=False):
     scan(tree, run, "--dead-code", "--format", ",".join(DEAD_FORMATS))
     report = json.loads((run / "basta-report.json").read_bytes())
     stats = report["statistics"]
-    if not stats["files"]:
+    if not stats["files"] and not baseline:
         raise ValueError("No supported files analyzed")
     if stats["unparsed"]:
         gaps.append(f"Dead code: {stats['unparsed']} unparsed files")
@@ -540,7 +580,189 @@ def analyze(tree, run, changes, gaps, sections):
     return files
 
 
-def main(state, changeset=""):
+def snapshot(tree, commit, dest, paths, *, whole_tree):
+    """Read regular Git blobs without checkout hooks, filters, symlinks or submodules."""
+    dest.mkdir()
+    blobs = []
+    for record in git(tree, "ls-tree", "-rlz", commit).split(b"\0"):
+        if not record:
+            continue
+        meta, path = record.split(b"\t", 1)
+        mode, _, oid, size = meta.split()
+        if mode not in (b"100644", b"100755"):
+            continue
+        name = path.decode()
+        if not whole_tree and name not in paths:
+            continue
+        if int(size) > 4 * 1024 * 1024:
+            if name in paths:
+                raise ValueError(f"Baseline file exceeds complexity limit: {name}")
+            continue
+        target = dest / name
+        if not target.is_relative_to(dest) or ".." in target.parts:
+            raise ValueError("Invalid baseline path")
+        blobs.append((oid, target))
+    # Batch object reads without holding the entire tree in memory.
+    with tempfile.TemporaryFile(dir=dest.parent) as data:
+        subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=tree,
+            input=b"".join(oid + b"\n" for oid, _ in blobs),
+            stdout=data,
+            stderr=subprocess.PIPE,
+            check=True,
+            timeout=90,
+        )
+        data.seek(0)
+        for oid, target in blobs:
+            actual, kind, size = data.readline().split()
+            if actual != oid or kind != b"blob":
+                raise ValueError("Invalid baseline blob")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data.read(int(size)))
+            if data.read(1) != b"\n":
+                raise ValueError("Truncated baseline blob")
+
+
+def baseline_functions(tree, run, paths):
+    scope = Changes(hunks={path: [] for path in paths})
+    functions = defaultdict(list)
+    gaps = []
+    for batch in batches(tree, gaps, scope, set()):
+        for row in diagnostics(run / "empty", batch, gaps):
+            functions[row["path"]].append(row)
+    if gaps:
+        raise ValueError(f"Incomplete function measurements for {len(gaps)} baseline files")
+    return functions
+
+
+def complexity_delta(row, changes, functions):
+    path = row["path"]
+    before = changes.previous_span(path, row["line"], row["line"])
+    functions_in_file = functions[changes.old_paths.get(path, path)]
+    matches = [f for f in functions_in_file if f["name"] == row["name"]]
+    if before is None:
+        return "unknown" if matches else "new"
+    if not matches:
+        # A replaced declaration can be a rename. Do not confirm it as a new function.
+        if any(before[1] <= f["line"] <= before[2] for f in functions_in_file):
+            return "unknown"
+        return "new"
+    previous = [f for f in matches if before[1] <= f["line"] <= before[2]]
+    if len(previous) > 1:
+        previous = [f for f in previous if f["byteColumn"] == row["byteColumn"]]
+    if len(previous) != 1:
+        return "unknown"
+    old = previous[0]
+    row["baseline"] = {k: old[k] for k in ("path", "name", "line", "cc")}
+    if row["cc"] > old["cc"]:
+        return "increased"
+    return "unchanged" if row["cc"] == old["cc"] else "improved"
+
+
+def clone_delta(row, changes, index):
+    mapped = [changes.previous_span(*side) for side in locations(row)]
+    if None in mapped:
+        return "new"
+    first, second = sorted(mapped)
+    # A shorter copy may now be detected structurally instead of by exact tokens.
+    matches = []
+    for old in index.get((first[0], second[0]), ()):
+        if row["kind"] == "exact" and old["kind"] != "exact":
+            continue
+        if row["kind"] == "similar" and old["kind"] == "renamed":
+            continue
+        spans = locations(old)
+        if all(max(a[1], b[1]) <= min(a[2], b[2]) for a, b in zip((first, second), spans)):
+            matches.append(old)
+    if not matches:
+        return "new"
+    if len(matches) != 1:
+        return "unknown"
+    old = matches[0]
+    # A tiny edge overlap can join unrelated blocks. Require at least half
+    # the shorter span on both sides to suppress a finding automatically.
+    for a, b in zip((first, second), locations(old)):
+        overlap = min(a[2], b[2]) - max(a[1], b[1]) + 1
+        if 2 * overlap < min(a[2] - a[1], b[2] - b[1]) + 1:
+            return "unknown"
+    row["baseline"] = {"kind": old["kind"], "tokens": old["tokens"], "locations": locations(old)}
+    if "similarity" in old:
+        row["baseline"]["similarity"] = old["similarity"]
+    if row["tokens"] > old["tokens"] or row.get("similarity", 0) > old.get("similarity", 0):
+        return "increased"
+    if row["tokens"] < old["tokens"] or row.get("similarity", 0) < old.get("similarity", 0):
+        return "improved"
+    return "unchanged"
+
+
+def compare_baseline(tree, run, commit, target, sections, gaps):
+    rows = sections["confirmed"] + sections["needsReview"]
+    if not rows:
+        return
+    changes = read_changeset(tree, f"{commit}..{target}", baseline=True)
+    base = run / "base"
+    by_kind = defaultdict(list)
+    for row in rows:
+        by_kind[row["reviewCase"]].append(row)
+    paths = {changes.old_paths.get(r["path"], r["path"]) for r in by_kind["complexity"]}
+    snapshot(tree, commit, base, paths, whole_tree=len(rows) != len(by_kind["complexity"]))
+    if by_kind["complexity"]:
+        try:
+            functions = baseline_functions(base, run, paths)
+            for row in by_kind["complexity"]:
+                row["delta"] = complexity_delta(row, changes, functions)
+        except SCAN_ERRORS as error:
+            gaps.append(f"Baseline complexity: {error}")
+    if by_kind["dead-code"]:
+        before_gaps = len(gaps)
+        findings = collect(
+            "Baseline dead code", dead_code(base, run / "previous", gaps, baseline=True), gaps
+        )
+        if len(gaps) == before_gaps:
+            old = {(r["path"], r["category"], r["name"]) for r in findings}
+            for row in by_kind["dead-code"]:
+                key = (
+                    changes.old_paths.get(row["path"], row["path"]),
+                    row["category"],
+                    row["name"],
+                )
+                row["delta"] = "unchanged" if key in old else "new"
+    regular = by_kind["exact"] + by_kind["similar"]
+    if regular or by_kind["renamed"]:
+        existing = list(pairs(base, run / "previous", baseline=True))
+        index = defaultdict(list)
+        compare_pairs(regular, existing, changes, index)
+        if by_kind["renamed"]:
+            renamed = renamed_pairs(base, run / "previous", existing, baseline=True)
+            compare_pairs(by_kind["renamed"], renamed, changes, index)
+
+
+def compare_pairs(rows, previous, changes, index):
+    for pair in previous:
+        first, second = locations(pair)
+        index[first[0], second[0]].append(pair)
+    for row in rows:
+        row["delta"] = clone_delta(row, changes, index)
+
+
+def filter_deltas(sections):
+    counts = defaultdict(Counter)
+    retained = {"confirmed": [], "needsReview": []}
+    for rows in sections.values():
+        for row in rows:
+            delta = row.setdefault("delta", "unknown")
+            counts[row["reviewCase"]][delta] += 1
+            if delta in ("unchanged", "improved"):
+                continue
+            if delta == "unknown":
+                row["section"] = "needsReview"
+            retained[row["section"]].append(row)
+    sections.update(retained)
+    return counts
+
+
+def main(state, changeset="", base_sha=None):
     tree = state / "pr"
     if not tree.is_dir() or tree.is_symlink() or JSCPD.resolve().is_relative_to(tree):
         raise ValueError("Expected reviewer state with a separate pr worktree and trusted jscpd")
@@ -554,9 +776,23 @@ def main(state, changeset=""):
     gaps = []
     sections = {"confirmed": [], "needsReview": []}
     files = 0
+    baseline = None
     if changes is None or changes.hunks or changes.removed:
         with tempfile.TemporaryDirectory(dir=run) as scratch:
             files = analyze(tree, Path(scratch), changes, gaps, sections)
+            if changes is not None:
+                start, target = changeset.split("..")
+                try:
+                    if base_sha:
+                        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_sha):
+                            raise ValueError("Invalid PR base commit")
+                        baseline = git(tree, "merge-base", base_sha, target).strip().decode()
+                    else:
+                        baseline = start
+                    compare_baseline(tree, Path(scratch), baseline, target, sections, gaps)
+                except (*SCAN_ERRORS, IndexError, StopIteration) as error:
+                    gaps.append(f"Baseline comparison: {error}")
+    deltas = filter_deltas(sections)
     confirmed = Counter(row["reviewCase"] for row in sections["confirmed"])
     pending = Counter(row["reviewCase"] for row in sections["needsReview"])
     totals = confirmed + pending
@@ -581,10 +817,12 @@ def main(state, changeset=""):
                 "mode": "full" if changes is None else "diff",
                 "changeset": changeset if changes is not None else None,
                 "fallbackReason": fallback,
+                "baseline": baseline,
+                "deltas": deltas,
                 "reviewScope": (
-                    "Report confirmed rows directly as policy P1. Verify only needsReview rows "
-                    "against the source and the exact PR diff. Full mode requires attribution "
-                    "for every row. Recheck open findings and read gaps.json for missing coverage."
+                    "Report confirmed regressions as policy P1. Verify needsReview rows against "
+                    "the baseline and the exact PR diff. Prove a new or worsened issue for "
+                    "unknown deltas. Recheck open findings and read gaps.json for missing coverage."
                 ),
                 "reviewCases": {
                     kind: {
@@ -603,4 +841,4 @@ def main(state, changeset=""):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True), sys.argv[2] if len(sys.argv) > 2 else "")
+    main(Path(sys.argv[1]).resolve(strict=True), *sys.argv[2:])
