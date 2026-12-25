@@ -50,7 +50,23 @@ STATE_ROOT = Path(
 )
 OUTCOMES_DIRNAME = ".outcomes"
 UNIT_PREFIX = "pr-review-"
-DEFAULT_REPO_ROOT = Path.cwd()
+
+
+def _safe_cwd() -> str:
+    """Current directory, or a placeholder when cwd no longer exists.
+
+    A reviewer's shell may have started inside a worktree that was removed by
+    the time a later `reviewer_session.py` invocation imports this module (the
+    launcher's `finish` step). Raising at import time would lose the outcome
+    record and leave state behind.
+    """
+    try:
+        return str(Path.cwd())
+    except OSError:
+        return "."
+
+
+DEFAULT_REPO_ROOT = _safe_cwd()
 
 # Environment namespaces that belong to the orchestrator's agent/UI session.
 # Inherited by the reviewer, they tie it to the parent session (pane status,
@@ -309,6 +325,9 @@ def write_launcher(
         f"{quoted}",
         "rc=$?",
         "trap - TERM INT",
+        # Leave the worktree before finish: it removes that directory, and a
+        # process whose cwd is gone cannot spawn tools or import cleanly.
+        f"cd {shlex.quote(str(repo_root))} || cd /",
         (
             f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} "
             f"finish --state-dir {shlex.quote(str(state))} "

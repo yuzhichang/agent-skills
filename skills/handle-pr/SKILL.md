@@ -306,14 +306,14 @@ gh api "repos/$repo/issues/$n/comments" -X POST -F body=@close.md --jq .html_url
 
 Only after the comment succeeds and a fresh check confirms the open state and assigned head, run `gh pr close "$n" --repo "$repo"`.
 
-Remove only your own worktree with `git -C "$repo_root" worktree remove --force "$tree"`. Leave the state directory to the orchestrator. As your last action, write exactly one line to the supplied `status.txt` even after failure. Use the actual PR number first, followed by the result. Omit findings text.
+Do not remove the worktree or the state directory yourself: the launcher's `finish` step removes the registered worktree and state directory after you exit. Deleting the worktree while your shell's working directory is inside it breaks every later tool call and loses `status.txt`. As your last action, write exactly one line to the supplied `status.txt` even after failure. Use the actual PR number first, followed by the result. Omit findings text.
 
 ```text
-<n> published <REQUEST_CHANGES|COMMENT|already-published|CLOSED> url=<review-url|comment-url> approve=<yes|no> label=<yes|no> worktree=<removed|failed> incomplete=<none|what is left>
+<n> published <REQUEST_CHANGES|COMMENT|already-published|CLOSED> url=<review-url|comment-url> approve=<yes|no> label=<yes|no> incomplete=<none|what is left>
 <n> failed <stage> incomplete=<what is left>
 ```
 
-Use `published` once the review is posted or confirmed and `CLOSED` only after confirmed closure. If approval, labeling or cleanup then fails, preserve the published URL and record the failed step in `incomplete`. Use `failed` if publication or closure could not be completed. Include the comment URL if the explanation was posted before a failed closure.
+Use `published` once the review is posted or confirmed and `CLOSED` only after confirmed closure. If approval or labeling then fails, preserve the published URL and record the failed step in `incomplete`. Use `failed` if publication or closure could not be completed. Include the comment URL if the explanation was posted before a failed closure.
 
 ## 3. Reap every reviewer session
 

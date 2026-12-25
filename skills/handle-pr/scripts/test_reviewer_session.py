@@ -121,6 +121,19 @@ def test_codex_invocation():
         os.environ.update(saved)
 
 
+def test_safe_cwd_handles_deleted_directory():
+    saved = os.getcwd()
+    with tempfile.TemporaryDirectory() as td:
+        doomed = Path(td) / "gone"
+        doomed.mkdir()
+        os.chdir(doomed)
+        try:
+            os.rmdir(doomed)
+            assert rs._safe_cwd() == "."
+        finally:
+            os.chdir(saved)
+
+
 def test_launcher_passes_prompt_and_cleans_env():
     with tempfile.TemporaryDirectory() as td:
         state = Path(td)
@@ -145,6 +158,8 @@ def test_launcher_passes_prompt_and_cleans_env():
         assert "trap 'true' TERM INT" in text
         assert " finish --state-dir " in text
         assert "exit \"$rc\"" in text
+        # finish runs after leaving the worktree it is about to remove
+        assert text.index(f"cd {state} || cd /") < text.index(" finish --state-dir ")
 
         launcher2 = rs.write_launcher(
             state=state,
