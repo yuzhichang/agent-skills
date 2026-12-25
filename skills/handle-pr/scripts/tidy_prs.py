@@ -397,7 +397,13 @@ def _matches_author(identity: dict | None, author: str) -> bool:
 def author_activity_since(
     pr: dict, detail: dict, since: dt.datetime
 ) -> bool:
-    """Whether the PR author committed or commented after `since`."""
+    """Whether the PR author committed or commented after `since`.
+
+    Commits count by `authoredDate` only: a server-side "Update with rebase"
+    keeps the original author and authoredDate but rewrites committer and
+    committedDate to the account that ran it, so committedDate must not count
+    as author activity.
+    """
     author = ((pr.get("author") or {}).get("login")) or ""
     if not author:
         return False
@@ -407,11 +413,6 @@ def author_activity_since(
             "authoredDate"
         ):
             if parse_time(commit["authoredDate"]) > since:
-                return True
-        if _matches_author(commit.get("committer"), author) and commit.get(
-            "committedDate"
-        ):
-            if parse_time(commit["committedDate"]) > since:
                 return True
     for comment in detail["comments"]["nodes"]:
         login = ((comment.get("author") or {}).get("login")) or ""
