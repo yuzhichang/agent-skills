@@ -7,10 +7,20 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 
 CC_LIMIT = 15
 SIMILARITY_LIMIT = 0.85
+TYPE2_MIN_LINES = 15
+DEAD_FORMATS = ("python", "javascript", "jsx", "typescript", "tsx", "vue", "svelte", "astro")
+TYPE2_FORMATS = (*DEAD_FORMATS, "go")
+LSP_TO_FORMAT = {"javascriptreact": "jsx", "typescriptreact": "tsx"}
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|testdata|fixtures?|__fixtures__|mocks?|__mocks__)/"
+    r"|(_test\.go|(^|[./])(spec|test)\.[cm]?[jt]sx?|_test\.py)$|(^|/)test_[^/]+\.py$",
+    re.IGNORECASE,
+)
 JSCPD = Path.home() / ".local/bin/jscpd"
 SCAN_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
@@ -173,7 +183,8 @@ def batches(tree, gaps):
         yield batch
 
 
-def pairs(tree, run):
+def scan(tree, run, *options):
+    run.mkdir(exist_ok=True)
     subprocess.run(
         [
             JSCPD,
@@ -182,7 +193,7 @@ def pairs(tree, run):
             "--workers",
             "2",
             "--no-gitignore",
-            f"--similarity={min(0.8, SIMILARITY_LIMIT)}",
+            *options,
             "--reporters",
             "json",
             "--output",
@@ -195,11 +206,19 @@ def pairs(tree, run):
         timeout=180,
         check=True,
     )
+
+
+def clones(tree, run, *options):
+    scan(tree, run, *options)
     report = json.loads((run / "jscpd-report.json").read_bytes())
     total = report["statistics"]["total"]
     if not total["sources"] or len(report["duplicates"]) != total["clones"]:
         raise ValueError("Empty or incomplete clone scan")
-    for pair in report["duplicates"]:
+    return report["duplicates"]
+
+
+def pairs(tree, run):
+    for pair in clones(tree, run, f"--similarity={min(0.8, SIMILARITY_LIMIT)}"):
         score = 1.0 if pair["kind"] == "exact" else pair["similarity"]
         if pair["kind"] not in ("exact", "similar") or not 0 <= score <= 1:
             raise ValueError("Invalid similarity ratio")
@@ -210,6 +229,81 @@ def pairs(tree, run):
             "similarity": score,
             "over": score > SIMILARITY_LIMIT,
         }
+
+
+def locations(pair):
+    return sorted(
+        (side["name"], side["start"], side["end"])
+        for side in (pair["firstFile"], pair["secondFile"])
+    )
+
+
+def renamed_pairs(tree, run, existing):
+    # Normalization can replace exact matches. Keep the original pass authoritative.
+    covered = defaultdict(list)
+    for pair in existing:
+        if pair["over"]:
+            (a, start, end), (b, other_start, other_end) = locations(pair)
+            covered[a, b].append((start, end, other_start, other_end))
+
+    for pair in clones(
+        tree,
+        run / "type2",
+        "--format",
+        ",".join(TYPE2_FORMATS),
+        "--ignore-identifiers=consistent",
+        "--kind",
+        "renamed",
+    ):
+        if pair["kind"] != "renamed":
+            raise ValueError("Unexpected Type-2 result")
+        (a, start, end), (b, other_start, other_end) = locations(pair)
+        if TEST_PATH.search(a) or TEST_PATH.search(b) or (a == b and end >= other_start):
+            continue
+        if min(end - start, other_end - other_start) + 1 < TYPE2_MIN_LINES:
+            continue
+        if any(
+            lo <= end and hi >= start and lo2 <= other_end and hi2 >= other_start
+            for lo, hi, lo2, hi2 in covered[a, b]
+        ):
+            continue
+        yield {"kind": "renamed", "firstFile": pair["firstFile"], "secondFile": pair["secondFile"]}
+
+
+def dead_code(tree, run, gaps):
+    scan(tree, run, "--dead-code", "--format", ",".join(DEAD_FORMATS))
+    report = json.loads((run / "basta-report.json").read_bytes())
+    stats = report["statistics"]
+    if not stats["files"]:
+        raise ValueError("No supported files analyzed")
+    if stats["unparsed"]:
+        gaps.append(f"Dead code: {stats['unparsed']} unparsed files")
+    if sum(item["count"] for item in stats["byCategory"]) != len(report["findings"]):
+        raise ValueError("Incomplete dead-code report")
+    for finding in report["findings"]:
+        if finding["language"] not in ("python", "js"):
+            raise ValueError("Unexpected dead-code language")
+        yield {
+            "kind": "dead-code",
+            "category": finding["category"],
+            "path": finding["path"],
+            "name": finding["name"],
+            "line": finding["start"]["line"],
+            "end": finding["end"]["line"],
+            "confidence": finding["confidence"],
+            "message": finding["message"],
+        }
+
+
+def collect(label, candidates, gaps, output):
+    try:
+        rows = list(candidates)
+    except SCAN_ERRORS as error:
+        gaps.append(f"{label}: {error}")
+        return []
+    for row in rows:
+        print(json.dumps(row), file=output)
+    return rows
 
 
 def main(state):
@@ -223,15 +317,13 @@ def main(state):
     workspace = run / "empty"
     workspace.mkdir()
     gaps = []
-    counts = {"files": 0, "functions": 0, "pairs": 0}
+    counts = {"files": 0, "functions": 0, "pairs": 0, "renamed": 0, "deadCode": 0}
+    formats = set()
     with (run / "metrics.jsonl").open("w") as output:
-        try:
-            for pair in list(pairs(tree, run)):
-                print(json.dumps(pair), file=output)
-                counts["pairs"] += 1
-        except SCAN_ERRORS as error:
-            gaps.append(f"Clone scan: {error}")
+        existing = collect("Clone scan", pairs(tree, run), gaps, output)
+        counts["pairs"] = len(existing)
         for batch in batches(tree, gaps):
+            formats.update(LSP_TO_FORMAT.get(lang, lang) for _, lang, _ in batch)
             try:
                 rows = list(diagnostics(workspace, batch, gaps))
             except SCAN_ERRORS as error:
@@ -241,6 +333,11 @@ def main(state):
                 print(json.dumps(row), file=output)
                 counts["functions"] += 1
             counts["files"] += len(batch)
+        if formats.intersection(DEAD_FORMATS):
+            counts["deadCode"] = len(collect("Dead code", dead_code(tree, run, gaps), gaps, output))
+        if formats.intersection(TYPE2_FORMATS):
+            renamed = renamed_pairs(tree, run, existing)
+            counts["renamed"] = len(collect("Type-2", renamed, gaps, output))
     if not counts["files"]:
         gaps.append("No supported documents analyzed for function complexity")
     (run / "gaps.json").write_text(json.dumps(gaps))
@@ -250,6 +347,7 @@ def main(state):
                 "run": str(run),
                 "ccLimit": CC_LIMIT,
                 "similarityLimit": SIMILARITY_LIMIT,
+                "type2MinLines": TYPE2_MIN_LINES,
                 **counts,
                 "gaps": len(gaps),
             }
