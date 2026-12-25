@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Regression checks for the additional review candidates in jscpd 5.4.4."""
 
-import io
 import json
 import subprocess
 import tempfile
@@ -29,29 +28,45 @@ class ReviewMetricsTest(unittest.TestCase):
         self.assertEqual(json.loads((run / "gaps.json").read_text()), [])
         self.assertEqual({p.name for p in run.iterdir()}, {"gaps.json", "metrics.jsonl"})
         rows = list(map(json.loads, (run / "metrics.jsonl").read_text().splitlines()))
-        cases = Counter(row["reviewCase"] for row in rows)
-        self.assertNotIn(None, cases)
+        sections = summary["sections"]
+        self.assertEqual(
+            [row["section"] for row in rows],
+            ["confirmed"] * sections["confirmed"] + ["needsReview"] * sections["needsReview"],
+        )
+        cases = Counter((row["section"], row["reviewCase"]) for row in rows)
         for kind, check in summary["reviewCases"].items():
-            self.assertTrue(check["verify"])
-            self.assertEqual(check["count"], cases[kind])
+            for section in sections:
+                self.assertEqual(check[section], cases[section, kind])
+            self.assertEqual(check["count"], check["confirmed"] + check["needsReview"])
+            self.assertEqual(bool(check["report"]), bool(check["confirmed"]))
+            self.assertEqual(bool(check["verify"]), bool(check["needsReview"]))
         return summary, rows
 
-    def test_review_cases_distinguish_candidates_from_coverage(self):
+    def test_diff_groups_p1s_before_cases_requiring_review(self):
+        anchor = {"path": "x.py", "line": 1, "end": 20}
+        clone = pair("unchanged.py", "x.py")
         rows = [
-            {"cc": 15, "over": False},
-            {"cc": 16, "over": True},
-            {"kind": "exact", "similarity": 1.0, "over": True},
-            {"kind": "similar", "similarity": 0.85, "over": False},
-            {"kind": "similar", "similarity": 0.851, "over": True},
-            {"kind": "renamed"},
-            {"kind": "dead-code"},
+            {**anchor, "cc": 15, "over": False},
+            {**anchor, "cc": 16, "over": True},
+            {**anchor, "kind": "dead-code"},
+            {**clone, "kind": "similar", "similarity": 0.85, "over": False},
+            {**clone, "kind": "similar", "similarity": 0.851, "over": True},
+            {**clone, "kind": "exact", "similarity": 1.0, "over": True},
+            clone,
+            {**anchor, "cc": 21, "over": True, "uncertainEnd": True},
         ]
-        counts = Counter()
-        output = io.StringIO()
-        self.assertEqual(metrics.write_rows(output, rows, counts), 5)
-        cases = [json.loads(line)["reviewCase"] for line in output.getvalue().splitlines()]
-        self.assertEqual(cases, ["complexity", "exact", "similar", "renamed", "dead-code"])
-        self.assertEqual(counts, Counter(metrics.REVIEW_CASES.keys()))
+        groups = {"confirmed": [], "needsReview": []}
+        metrics.group_rows(groups, rows, metrics.Changes({"x.py": [(10, 10)]}))
+        self.assertEqual([r["reviewCase"] for r in groups["confirmed"]], ["complexity", "exact"])
+        self.assertEqual(
+            [r["reviewCase"] for r in groups["needsReview"]],
+            ["dead-code", "similar", "renamed", "complexity"],
+        )
+        self.assertTrue(all(row["matchedPath"] == "x.py" for row in groups["confirmed"]))
+        fallback = {"confirmed": [], "needsReview": []}
+        metrics.group_rows(fallback, rows)
+        self.assertEqual(fallback["confirmed"], [])
+        self.assertEqual(len(fallback["needsReview"]), 6)
 
     def test_filter_both_spans_and_preserve_unscored_candidates(self):
         candidate = pair("a.go", "b.go")
@@ -131,15 +146,19 @@ class ReviewMetricsTest(unittest.TestCase):
             summary, rows = self.scan(state, f"{base}..{head}")
             self.assertEqual((summary["mode"], summary["files"]), ("diff", 2))
             self.assertEqual([r["name"] for r in rows if "cc" in r], ["changed"])
+            self.assertEqual(next(r["section"] for r in rows if "cc" in r), "confirmed")
             orphan = next(r for r in rows if r.get("name") == "old")
+            self.assertEqual(orphan["section"], "needsReview")
             self.assertEqual((orphan["path"], orphan["matchedPath"]), ("util.ts", "index.ts"))
             self.assertTrue(all(r["matchedPath"] in (renamed.name, "index.ts") for r in rows))
 
             summary, rows = self.scan(state, f"{head}..{head}")
             self.assertEqual((summary["mode"], summary["files"], rows), ("diff", 0, []))
+            self.assertEqual(summary["sections"], {"confirmed": 0, "needsReview": 0})
             summary, rows = self.scan(state, f"{'0' * 40}..{head}")
             self.assertEqual((summary["mode"], summary["files"]), ("full", 4))
             self.assertTrue(summary["fallbackReason"])
+            self.assertTrue(all(row["section"] == "needsReview" for row in rows))
             self.assertTrue(any(row.get("name") == "unrelated" for row in rows))
 
     @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")

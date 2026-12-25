@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """Emit review candidates for a screened FROM..TO range, or the full head on failure.
 
-Each metrics.jsonl row has a reviewCase key into the summary's reviewCases.
-The agent verifies the evidence and PR attribution.
+metrics.jsonl lists confirmed policy P1s first, then cases needing agent review.
+Without a usable diff, every row needs attribution by the reviewer.
 """
 
 import ast
@@ -19,15 +19,16 @@ from pathlib import Path
 CC_LIMIT = 15
 SIMILARITY_LIMIT = 0.85
 TYPE2_MIN_LINES = 15
+CONFIRMED = {
+    "complexity": f"Report function CC > {CC_LIMIT} with its location, score and limit.",
+    "exact": "Report the 100% token match with both locations.",
+}
 REVIEW_CASES = {
     "complexity": (
-        f"Function CC > {CC_LIMIT}. Trace the full body, including callbacks and nested "
-        "functions, to locate the changed logic even if the declaration is unchanged."
+        f"Function CC > {CC_LIMIT}. Establish whether the diff touches the function body, "
+        "including callbacks and nested functions."
     ),
-    "exact": (
-        "Exact token match (100%). Compare both ranges and verify that a changed hunk "
-        "touches either copy, including a copy of unchanged code."
-    ),
+    "exact": "Exact token match (100%). Establish whether the diff touches either copy.",
     "similar": (
         f"Structural similarity > {SIMILARITY_LIMIT}. Check both functions and their "
         "control flow against the changed hunks. Rule out matching artifacts."
@@ -297,8 +298,9 @@ def function_ends(documents, rows):
                 continue
             # For block languages, retain nested scopes until a closing brace
             # at the declaration's indentation. Leave uncertain ends to review.
-            row["end"] = len(lines)
             if language in ("python", "ruby"):
+                row["end"] = len(lines)
+                row["uncertainEnd"] = True
                 continue
             first = lines[start - 1].expandtabs()
             indent = len(first) - len(first.lstrip())
@@ -314,6 +316,9 @@ def function_ends(documents, rows):
                 ):
                     row["end"] = i + 1
                     break
+            else:
+                row["end"] = len(lines)
+                row["uncertainEnd"] = True
 
 
 def batches(tree, gaps, changes, formats):
@@ -470,30 +475,32 @@ def collect(label, candidates, gaps):
         return []
 
 
-def write_rows(output, rows, case_counts, changes=None):
-    written = 0
+def group_rows(sections, rows, changes=None):
     for row in rows:
         kind = row.get("kind", "complexity")
         if not row.get("over") and kind not in ("renamed", "dead-code"):
             continue
+        section = "needsReview"
         if changes is not None:
             matched = changes.matched_path(row)
             if matched is None:
                 continue
             row = {**row, "matchedPath": matched}
-        case_counts[kind] += 1
-        print(json.dumps({**row, "reviewCase": kind}), file=output)
-        written += 1
-    return written
+            if kind in CONFIRMED and (
+                not row.get("uncertainEnd") or changes.touches(matched, row["line"], row["line"])
+            ):
+                section = "confirmed"
+        sections[section].append({**row, "reviewCase": kind, "section": section})
 
 
-def analyze(tree, run, changes, gaps, output, counts, case_counts):
+def analyze(tree, run, changes, gaps, sections):
     version = subprocess.check_output([JSCPD, "--version"], cwd=run, timeout=5)
     if version.strip() != b"jscpd 5.4.4":
         raise ValueError("Expected jscpd 5.4.4")
     workspace = run / "empty"
     workspace.mkdir()
     formats = set()
+    files = 0
     for batch in batches(tree, gaps, changes, formats):
         try:
             rows = list(diagnostics(workspace, batch, gaps))
@@ -502,20 +509,21 @@ def analyze(tree, run, changes, gaps, output, counts, case_counts):
             continue
         if changes is not None:
             function_ends(batch, rows)
-        counts["functions"] += write_rows(output, rows, case_counts, changes)
-        counts["files"] += len(batch)
-    if changes is None and not counts["files"]:
+        group_rows(sections, rows, changes)
+        files += len(batch)
+    if changes is None and not files:
         gaps.append("No supported documents analyzed for function complexity")
     if formats.intersection(DEAD_FORMATS):
         findings = collect("Dead code", dead_code(tree, run, gaps), gaps)
-        counts["deadCode"] = write_rows(output, findings, case_counts, changes)
+        group_rows(sections, findings, changes)
     if changes is not None and not changes.hunks:
-        return
+        return files
     existing = collect("Clone scan", pairs(tree, run), gaps)
-    counts["pairs"] = write_rows(output, existing, case_counts, changes)
+    group_rows(sections, existing, changes)
     if formats.intersection(TYPE2_FORMATS):
         renamed = collect("Type-2", renamed_pairs(tree, run, existing, changes), gaps)
-        counts["renamed"] = write_rows(output, renamed, case_counts, changes)
+        group_rows(sections, renamed, changes)
+    return files
 
 
 def main(state, changeset=""):
@@ -530,12 +538,18 @@ def main(state, changeset=""):
         changes = None
         fallback = str(error) or "Incomplete Git diff"
     gaps = []
-    counts = {"files": 0, "functions": 0, "pairs": 0, "renamed": 0, "deadCode": 0}
-    case_counts = Counter()
+    sections = {"confirmed": [], "needsReview": []}
+    files = 0
+    if changes is None or changes.hunks or changes.removed:
+        with tempfile.TemporaryDirectory(dir=run) as scratch:
+            files = analyze(tree, Path(scratch), changes, gaps, sections)
+    confirmed = Counter(row["reviewCase"] for row in sections["confirmed"])
+    pending = Counter(row["reviewCase"] for row in sections["needsReview"])
+    totals = confirmed + pending
     with (run / "metrics.jsonl").open("w") as output:
-        if changes is None or changes.hunks or changes.removed:
-            with tempfile.TemporaryDirectory(dir=run) as scratch:
-                analyze(tree, Path(scratch), changes, gaps, output, counts, case_counts)
+        for rows in sections.values():
+            for row in rows:
+                print(json.dumps(row), file=output)
     (run / "gaps.json").write_text(json.dumps(gaps))
     print(
         json.dumps(
@@ -544,18 +558,28 @@ def main(state, changeset=""):
                 "ccLimit": CC_LIMIT,
                 "similarityLimit": SIMILARITY_LIMIT,
                 "type2MinLines": TYPE2_MIN_LINES,
-                **counts,
+                "files": files,
+                "functions": totals["complexity"],
+                "pairs": totals["exact"] + totals["similar"],
+                "renamed": totals["renamed"],
+                "deadCode": totals["dead-code"],
+                "sections": {section: len(rows) for section, rows in sections.items()},
                 "mode": "full" if changes is None else "diff",
                 "changeset": changeset if changes is not None else None,
                 "fallbackReason": fallback,
                 "reviewScope": (
-                    "Only candidates appear in metrics.jsonl. Use reviewCase to look up "
-                    "the check in reviewCases. In full mode filter by the PR manually. Verify "
-                    "the evidence and attribution to the exact from..to diff before reporting "
-                    "P1. Recheck open findings separately. Check gaps.json for missing coverage."
+                    "Report confirmed rows directly as policy P1. Verify only needsReview rows "
+                    "against the source and the exact PR diff. Full mode requires attribution "
+                    "for every row. Recheck open findings and read gaps.json for missing coverage."
                 ),
                 "reviewCases": {
-                    kind: {"count": case_counts[kind], "verify": instruction}
+                    kind: {
+                        "count": totals[kind],
+                        "confirmed": confirmed[kind],
+                        "needsReview": pending[kind],
+                        "report": CONFIRMED[kind] if confirmed[kind] else None,
+                        "verify": instruction if pending[kind] else None,
+                    }
                     for kind, instruction in REVIEW_CASES.items()
                 },
                 "gaps": len(gaps),
