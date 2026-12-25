@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -I
-"""Run jscpd on the full head and explain which rows need agent verification.
+"""Emit review candidates for a screened FROM..TO range, or the full head on failure.
 
 Each metrics.jsonl row has a reviewCase key into the summary's reviewCases.
-Null marks coverage only. The agent verifies the evidence and PR attribution.
+The agent verifies the evidence and PR attribution.
 """
 
+import ast
 import io
 import json
 import re
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 CC_LIMIT = 15
@@ -88,6 +90,94 @@ RUBY_FILES = [
     "Thorfile",
     "Vagrantfile",
 ]
+
+
+@dataclass
+class Changes:
+    hunks: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
+    removed: dict[str, str] = field(default_factory=dict)
+
+    def touches(self, path, start, end):
+        return any(start <= hi and lo <= end for lo, hi in self.hunks.get(path, ()))
+
+    def matched_path(self, row):
+        if "firstFile" in row:
+            return next((side[0] for side in locations(row) if self.touches(*side)), None)
+        if self.touches(row["path"], row["line"], row["end"]):
+            return row["path"]
+        if row.get("kind") == "dead-code":
+            # A deleted caller can orphan a declaration in an unchanged file.
+            path = Path(row["path"])
+            name = path.parent.name if path.stem in ("index", "__init__") else path.stem
+            return self.removed.get(row["name"] or name)
+        return None
+
+
+def read_changeset(tree, changeset):
+    start_id, _, target = changeset.partition("..")
+    if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in (start_id, target)):
+        raise ValueError("Expected the screened FROM..TO commit IDs")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-pager", *args], cwd=tree, stderr=subprocess.PIPE, timeout=60
+        )
+
+    if git("rev-parse", "HEAD").strip().decode() != target:
+        raise ValueError("Changeset target differs from the review worktree HEAD")
+    if start_id == target:
+        return Changes()
+    diff = git(
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-relative",
+        "--find-renames",
+        "--raw",
+        "-z",
+        "--patch",
+        "--unified=0",
+        "--inter-hunk-context=0",
+        changeset,
+        "--",
+    )
+    changes = Changes()
+    if not diff:
+        return changes
+    # Raw -z records give literal paths even for renames, tabs and newlines.
+    raw, patch = diff.split(b"\0\0", 1)
+    records = iter(raw.split(b"\0"))
+    patches = re.split(rb"^diff --git ", patch, flags=re.MULTILINE)[1:]
+    for section in patches:
+        status = next(records).split()[-1][:1]
+        original = next(records).decode()
+        path = next(records).decode() if status == b"R" else original
+        language = LANGUAGES.get(Path(original).suffix[1:].lower())
+        check_removed = LSP_TO_FORMAT.get(language, language) in DEAD_FORMATS
+        spans = []
+        for hunk in re.split(rb"^@@ ", section, flags=re.MULTILINE)[1:]:
+            header, _, body = hunk.partition(b"\n")
+            match = re.match(rb"-\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", header)
+            if not match:
+                raise ValueError("Malformed diff hunk")
+            start, size = int(match[1]), int(match[2] or 1)
+            # A deletion at +n,0 lies strictly between head lines n and n+1.
+            spans.append((start, start + size - 1) if size else (start + 1, start))
+            if check_removed:
+                removed = set()
+                for line in body.decode(errors="replace").split("\n"):
+                    if line.startswith("-"):
+                        removed.update(re.findall(r"[\w$-]+", line[1:]))
+                    elif line.startswith("+"):
+                        removed.difference_update(re.findall(r"[\w$-]+", line[1:]))
+                for name in removed:
+                    changes.removed.setdefault(name, original)
+        if spans and status != b"D":
+            changes.hunks[path] = spans
+    if next(records, None) is not None:
+        raise ValueError("Incomplete changeset patch")
+    return changes
 
 
 def packet(method, params=None, number=None):
@@ -180,7 +270,53 @@ def diagnostics(workspace, documents, gaps):
     gaps.extend(f"Missing document response for {path}" for path in pending.values())
 
 
-def batches(tree, gaps):
+def function_ends(documents, rows):
+    """Bound over-limit anchors for hunk matching. jscpd marks only the opening line."""
+    by_path = defaultdict(list)
+    for row in rows:
+        if row["over"]:
+            by_path[row["path"]].append(row)
+    for path, language, text in documents:
+        if path not in by_path:
+            continue
+        lines = text.split("\n")
+        ends = {}
+        if language == "python":
+            try:
+                ends = {
+                    node.lineno: node.end_lineno
+                    for node in ast.walk(ast.parse(text))
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                }
+            except (SyntaxError, ValueError, RecursionError):
+                pass
+        for row in by_path[path]:
+            start = row["line"]
+            if start in ends:
+                row["end"] = ends[start]
+                continue
+            # For block languages, retain nested scopes until a closing brace
+            # at the declaration's indentation. Leave uncertain ends to review.
+            row["end"] = len(lines)
+            if language in ("python", "ruby"):
+                continue
+            first = lines[start - 1].expandtabs()
+            indent = len(first) - len(first.lstrip())
+            if first.count("{") == first.count("}") and first.rstrip().endswith(("}", ";")):
+                row["end"] = start
+                continue
+            for i in range(start, len(lines)):
+                line = lines[i].expandtabs()
+                if (
+                    line.lstrip().startswith("}")
+                    and len(line) - len(line.lstrip()) <= indent
+                    and "{" not in line
+                ):
+                    row["end"] = i + 1
+                    break
+
+
+def batches(tree, gaps, changes, formats):
     batch = []
     size = 0
     for folder, dirs, files in tree.walk(on_error=lambda error: gaps.append(str(error))):
@@ -192,6 +328,9 @@ def batches(tree, gaps):
             if not lang or source.is_symlink():
                 continue
             path = str(source.relative_to(tree))
+            formats.add(LSP_TO_FORMAT.get(lang, lang))
+            if changes is not None and path not in changes.hunks:
+                continue
             try:
                 if source.stat().st_size > 4 * 1024 * 1024:
                     gaps.append(f"{path}: over 4 MiB")
@@ -266,11 +405,11 @@ def locations(pair):
     )
 
 
-def renamed_pairs(tree, run, existing):
+def renamed_pairs(tree, run, existing, changes=None):
     # Normalization can replace exact matches. Keep the original pass authoritative.
     covered = defaultdict(list)
     for pair in existing:
-        if pair["over"]:
+        if pair["over"] and (changes is None or changes.matched_path(pair)):
             (a, start, end), (b, other_start, other_end) = locations(pair)
             covered[a, b].append((start, end, other_start, other_end))
 
@@ -331,50 +470,72 @@ def collect(label, candidates, gaps):
         return []
 
 
-def write_rows(output, rows, case_counts):
+def write_rows(output, rows, case_counts, changes=None):
+    written = 0
     for row in rows:
         kind = row.get("kind", "complexity")
-        candidate = row.get("over") or kind in ("renamed", "dead-code")
-        if candidate:
-            case_counts[kind] += 1
-        print(json.dumps({**row, "reviewCase": kind if candidate else None}), file=output)
-    return len(rows)
+        if not row.get("over") and kind not in ("renamed", "dead-code"):
+            continue
+        if changes is not None:
+            matched = changes.matched_path(row)
+            if matched is None:
+                continue
+            row = {**row, "matchedPath": matched}
+        case_counts[kind] += 1
+        print(json.dumps({**row, "reviewCase": kind}), file=output)
+        written += 1
+    return written
 
 
-def main(state):
-    tree = state / "pr"
-    if not tree.is_dir() or tree.is_symlink() or JSCPD.resolve().is_relative_to(tree):
-        raise ValueError("Expected reviewer state with a separate pr worktree and trusted jscpd")
-    run = Path(tempfile.mkdtemp(prefix="metrics-", dir=state))
+def analyze(tree, run, changes, gaps, output, counts, case_counts):
     version = subprocess.check_output([JSCPD, "--version"], cwd=run, timeout=5)
     if version.strip() != b"jscpd 5.4.4":
         raise ValueError("Expected jscpd 5.4.4")
     workspace = run / "empty"
     workspace.mkdir()
+    formats = set()
+    for batch in batches(tree, gaps, changes, formats):
+        try:
+            rows = list(diagnostics(workspace, batch, gaps))
+        except SCAN_ERRORS as error:
+            gaps.append({"error": str(error), "paths": [path for path, _, _ in batch]})
+            continue
+        if changes is not None:
+            function_ends(batch, rows)
+        counts["functions"] += write_rows(output, rows, case_counts, changes)
+        counts["files"] += len(batch)
+    if changes is None and not counts["files"]:
+        gaps.append("No supported documents analyzed for function complexity")
+    if formats.intersection(DEAD_FORMATS):
+        findings = collect("Dead code", dead_code(tree, run, gaps), gaps)
+        counts["deadCode"] = write_rows(output, findings, case_counts, changes)
+    if changes is not None and not changes.hunks:
+        return
+    existing = collect("Clone scan", pairs(tree, run), gaps)
+    counts["pairs"] = write_rows(output, existing, case_counts, changes)
+    if formats.intersection(TYPE2_FORMATS):
+        renamed = collect("Type-2", renamed_pairs(tree, run, existing, changes), gaps)
+        counts["renamed"] = write_rows(output, renamed, case_counts, changes)
+
+
+def main(state, changeset=""):
+    tree = state / "pr"
+    if not tree.is_dir() or tree.is_symlink() or JSCPD.resolve().is_relative_to(tree):
+        raise ValueError("Expected reviewer state with a separate pr worktree and trusted jscpd")
+    run = Path(tempfile.mkdtemp(prefix="metrics-", dir=state))
+    fallback = None
+    try:
+        changes = read_changeset(tree, changeset)
+    except (*SCAN_ERRORS, IndexError, StopIteration) as error:
+        changes = None
+        fallback = str(error) or "Incomplete Git diff"
     gaps = []
     counts = {"files": 0, "functions": 0, "pairs": 0, "renamed": 0, "deadCode": 0}
     case_counts = Counter()
-    formats = set()
     with (run / "metrics.jsonl").open("w") as output:
-        existing = collect("Clone scan", pairs(tree, run), gaps)
-        counts["pairs"] = write_rows(output, existing, case_counts)
-        for batch in batches(tree, gaps):
-            formats.update(LSP_TO_FORMAT.get(lang, lang) for _, lang, _ in batch)
-            try:
-                rows = list(diagnostics(workspace, batch, gaps))
-            except SCAN_ERRORS as error:
-                gaps.append({"error": str(error), "paths": [path for path, _, _ in batch]})
-                continue
-            counts["functions"] += write_rows(output, rows, case_counts)
-            counts["files"] += len(batch)
-        if formats.intersection(DEAD_FORMATS):
-            findings = collect("Dead code", dead_code(tree, run, gaps), gaps)
-            counts["deadCode"] = write_rows(output, findings, case_counts)
-        if formats.intersection(TYPE2_FORMATS):
-            renamed = collect("Type-2", renamed_pairs(tree, run, existing), gaps)
-            counts["renamed"] = write_rows(output, renamed, case_counts)
-    if not counts["files"]:
-        gaps.append("No supported documents analyzed for function complexity")
+        if changes is None or changes.hunks or changes.removed:
+            with tempfile.TemporaryDirectory(dir=run) as scratch:
+                analyze(tree, Path(scratch), changes, gaps, output, counts, case_counts)
     (run / "gaps.json").write_text(json.dumps(gaps))
     print(
         json.dumps(
@@ -384,9 +545,12 @@ def main(state):
                 "similarityLimit": SIMILARITY_LIMIT,
                 "type2MinLines": TYPE2_MIN_LINES,
                 **counts,
+                "mode": "full" if changes is None else "diff",
+                "changeset": changeset if changes is not None else None,
+                "fallbackReason": fallback,
                 "reviewScope": (
-                    "Counts cover the full head. Use each metrics.jsonl row's reviewCase "
-                    "to look up its check in reviewCases. Null means coverage only. Verify "
+                    "Only candidates appear in metrics.jsonl. Use reviewCase to look up "
+                    "the check in reviewCases. In full mode filter by the PR manually. Verify "
                     "the evidence and attribution to the exact from..to diff before reporting "
                     "P1. Recheck open findings separately. Check gaps.json for missing coverage."
                 ),
@@ -401,4 +565,4 @@ def main(state):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]).resolve(strict=True))
+    main(Path(sys.argv[1]).resolve(strict=True), sys.argv[2] if len(sys.argv) > 2 else "")

@@ -22,6 +22,20 @@ def pair(left, right, start=1, end=15):
 
 
 class ReviewMetricsTest(unittest.TestCase):
+    def scan(self, state, *args):
+        result = subprocess.check_output([metrics.__file__, state, *args], cwd=state / "pr")
+        summary = json.loads(result)
+        run = Path(summary["run"])
+        self.assertEqual(json.loads((run / "gaps.json").read_text()), [])
+        self.assertEqual({p.name for p in run.iterdir()}, {"gaps.json", "metrics.jsonl"})
+        rows = list(map(json.loads, (run / "metrics.jsonl").read_text().splitlines()))
+        cases = Counter(row["reviewCase"] for row in rows)
+        self.assertNotIn(None, cases)
+        for kind, check in summary["reviewCases"].items():
+            self.assertTrue(check["verify"])
+            self.assertEqual(check["count"], cases[kind])
+        return summary, rows
+
     def test_review_cases_distinguish_candidates_from_coverage(self):
         rows = [
             {"cc": 15, "over": False},
@@ -34,11 +48,9 @@ class ReviewMetricsTest(unittest.TestCase):
         ]
         counts = Counter()
         output = io.StringIO()
-        self.assertEqual(metrics.write_rows(output, rows, counts), len(rows))
+        self.assertEqual(metrics.write_rows(output, rows, counts), 5)
         cases = [json.loads(line)["reviewCase"] for line in output.getvalue().splitlines()]
-        self.assertEqual(
-            cases, [None, "complexity", "exact", None, "similar", "renamed", "dead-code"]
-        )
+        self.assertEqual(cases, ["complexity", "exact", "similar", "renamed", "dead-code"])
         self.assertEqual(counts, Counter(metrics.REVIEW_CASES.keys()))
 
     def test_filter_both_spans_and_preserve_unscored_candidates(self):
@@ -65,6 +77,71 @@ class ReviewMetricsTest(unittest.TestCase):
                 candidate, list(metrics.renamed_pairs(None, Path(), [dict(covered, over=False)]))
             )
 
+    def test_clone_hunks_on_either_side_and_deletions(self):
+        changes = metrics.Changes({"right.go": [(17, 18)], "left.go": [(8, 7)]})
+        self.assertEqual(changes.matched_path(pair("a.go", "right.go", 17, 31)), "right.go")
+        self.assertEqual(changes.matched_path(pair("left.go", "other.go")), "left.go")
+        self.assertIsNone(changes.matched_path(pair("other.go", "right.go")))
+        self.assertFalse(changes.touches("left.go", 8, 20))
+        self.assertFalse(changes.touches("left.go", 1, 7))
+
+    @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")
+    def test_diff_scope_empty_range_and_failed_range(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            tree = state / "pr"
+            tree.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(
+                    [
+                        "git",
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@localhost",
+                        "-c",
+                        "commit.gpgsign=false",
+                        *args,
+                    ],
+                    cwd=tree,
+                    text=True,
+                ).strip()
+
+            git("init", "-q")
+            branches = "".join(f"    if x == {i}: return {i}\n" for i in range(15))
+            code = f"def earlier(x):\n{branches}\ndef changed(x):\n{branches}    return -1\n"
+            source = tree / "old.py"
+            source.write_text(code)
+            (tree / "untouched.py").write_text(f"def unrelated(x):\n{branches}")
+            (tree / "index.ts").write_text('import { old, live } from "./util"; old(); live();\n')
+            (tree / "util.ts").write_text("export function old() {}\nexport function live() {}\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            renamed = source.rename(tree / "renamed 文件.py")
+            renamed.write_text(code.replace("return -1", "return -2"))
+            (tree / "index.ts").write_text('import { live } from "./util"; live();\n')
+            git("add", "-A")
+            git("commit", "-qm", "change body and drop a use")
+            head = git("rev-parse", "HEAD")
+
+            summary, rows = self.scan(state, f"{base}..{head}")
+            self.assertEqual((summary["mode"], summary["files"]), ("diff", 2))
+            self.assertEqual([r["name"] for r in rows if "cc" in r], ["changed"])
+            orphan = next(r for r in rows if r.get("name") == "old")
+            self.assertEqual((orphan["path"], orphan["matchedPath"]), ("util.ts", "index.ts"))
+            self.assertTrue(all(r["matchedPath"] in (renamed.name, "index.ts") for r in rows))
+
+            summary, rows = self.scan(state, f"{head}..{head}")
+            self.assertEqual((summary["mode"], summary["files"], rows), ("diff", 0, []))
+            summary, rows = self.scan(state, f"{'0' * 40}..{head}")
+            self.assertEqual((summary["mode"], summary["files"]), ("full", 4))
+            self.assertTrue(summary["fallbackReason"])
+            self.assertTrue(any(row.get("name") == "unrelated" for row in rows))
+
     @unittest.skipUnless(metrics.JSCPD.is_file(), "requires the pinned local jscpd")
     def test_go_and_script_scopes_and_fresh_reports(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -72,34 +149,24 @@ class ReviewMetricsTest(unittest.TestCase):
             tree = state / "pr"
             tree.mkdir()
 
-            def scan():
-                result = subprocess.check_output([metrics.__file__, state], cwd=tree)
-                summary = json.loads(result)
-                run = Path(summary["run"])
-                self.assertEqual(json.loads((run / "gaps.json").read_text()), [])
-                rows = list(map(json.loads, (run / "metrics.jsonl").read_text().splitlines()))
-                cases = Counter(row["reviewCase"] for row in rows if row["reviewCase"])
-                for kind, check in summary["reviewCases"].items():
-                    self.assertTrue(check["verify"])
-                    self.assertEqual(check["count"], cases[kind])
-                return run, rows
-
             for prefix in ("left", "right"):
                 statements = "".join(f"    x = {prefix}Step(x, {i})\n" for i in range(16))
                 (tree / f"{prefix}.go").write_text(
                     f"package demo\nfunc {prefix}(x int) int {{\n{statements}    return x\n}}\n"
                 )
-            first, rows = scan()
-            self.assertFalse((first / "basta-report.json").exists())
+            first, rows = self.scan(state)
+            self.assertEqual(first["mode"], "full")
+            self.assertTrue(first["fallbackReason"])
+            self.assertEqual(first["files"], 2)
             self.assertTrue(any(row.get("kind") == "renamed" for row in rows))
-            self.assertTrue(any("cc" in row for row in rows))
+            self.assertFalse(any("cc" in row for row in rows))
 
             (tree / "main.py").write_text("from helper import run\nrun()\n")
             (tree / "helper.py").write_text("def run(): pass\ndef old(): pass\n")
             (tree / "index.ts").write_text('import { run } from "./util"; run();\n')
             (tree / "util.ts").write_text("export function run() {}\nexport function old() {}\n")
-            second, rows = scan()
-            self.assertNotEqual(first, second)
+            second, rows = self.scan(state)
+            self.assertNotEqual(first["run"], second["run"])
             findings = [(r["path"], r["name"]) for r in rows if r.get("kind") == "dead-code"]
             self.assertCountEqual(findings, [("helper.py", "old"), ("util.ts", "old")])
 
