@@ -42,6 +42,8 @@ from __future__ import annotations
 
 from screen_common import gate_reason, prepare_candidate, run_screen_cli
 
+ENTERPRISE_REPO = "infiniflow-ai/ragflow_enterprise"
+
 DESCRIPTION = (
     "Screen GitHub PRs for Phase 2 (merge-ready): approved by me on the current "
     "head, labelled ci, with no failing or pending checks and not stacked. The "
@@ -72,7 +74,11 @@ def phase2_entry(
     """
     if entry.get("stacked_on"):
         return None, f"stacked on #{entry['stacked_on']}"
-    if "ci" not in entry["labels"]:
+    labels = set(entry["labels"])
+    if repo == ENTERPRISE_REPO:
+        if not ({"ci", "merge_oss_ci"} & labels):
+            return None, "missing ci/merge_oss_ci label"
+    elif "ci" not in labels:
         return None, "missing ci label"
     if not mine:
         return None, "no review from me"
@@ -89,6 +95,34 @@ def phase2_entry(
     )
     if last.get("state") != "APPROVED":
         return None, f"my latest state-changing review is {last.get('state')}, not APPROVED"
+
+    # Another human reviewer's latest state-changing review on this head can
+    # still block the PR. Bots never block merge reminders.
+    latest_by_reviewer: dict[str, dict] = {}
+    for review in reviews:
+        user = review.get("user") or {}
+        login = user.get("login") or ""
+        if not login or login == me:
+            continue
+        if (user.get("type") or "") == "Bot" or login.endswith("[bot]"):
+            continue
+        if review.get("commit_id") != entry["head_sha"]:
+            continue
+        if (review.get("state") or "").upper() not in {"APPROVED", "CHANGES_REQUESTED"}:
+            continue
+        previous = latest_by_reviewer.get(login)
+        if previous is None or (
+            review.get("submitted_at") or "", review.get("id") or 0
+        ) >= (
+            previous.get("submitted_at") or "", previous.get("id") or 0
+        ):
+            latest_by_reviewer[login] = review
+    blocking = sorted(
+        login for login, review in latest_by_reviewer.items()
+        if (review.get("state") or "").upper() == "CHANGES_REQUESTED"
+    )
+    if blocking:
+        return None, "another reviewer requested changes: " + ", ".join(blocking)
 
     reason = gate_reason(checks, "2")
     if reason:

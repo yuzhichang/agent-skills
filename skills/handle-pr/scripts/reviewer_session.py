@@ -191,6 +191,47 @@ def pid_cgroup(pid: int) -> str:
     return lines[0] if lines else ""
 
 
+def pid_start_time(pid: int) -> str:
+    """Process start time from /proc/<pid>/stat (field 22), or "" if gone."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+        rest = data[data.rindex(")") + 2 :].split()
+    except (OSError, ValueError):
+        return ""
+    return rest[19] if len(rest) > 19 else ""
+
+
+def reviewer_process_matches(pid: int, identity: dict, unit: str = "") -> bool:
+    """Whether `pid` is still the reviewer recorded in `identity`.
+
+    A recorded PID can be reused by an unrelated process after the reviewer
+    exited. Require the same process start time for the recorded PID, and use
+    the unit cgroup for any other PID. Without a verified identity the caller
+    must not signal the process.
+    """
+    if pid <= 0 or not pid_alive(pid):
+        return False
+    start = pid_start_time(pid)
+    if not start:
+        return False
+    recorded_pid = int(identity.get("pid") or 0)
+    if pid == recorded_pid:
+        recorded_start = identity.get("pid_start")
+        if not recorded_start or str(recorded_start) != start:
+            return False
+        recorded_cgroup = str(identity.get("cgroup") or "")
+        if recorded_cgroup:
+            current = pid_cgroup(pid)
+            if current and current != recorded_cgroup:
+                return False
+        return True
+    if unit:
+        current = pid_cgroup(pid)
+        if f"{unit}.service" in current or unit in current:
+            return True
+    return False
+
+
 def clean_env() -> dict:
     """Orchestrator environment with agent/UI session namespaces removed."""
     return {
@@ -266,7 +307,15 @@ def agent_invocation(
             "exec",
             "-C",
             str(worktree),
-            "--dangerously-bypass-approvals-and-sandbox",
+            "--sandbox",
+            "workspace-write",
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            "sandbox_workspace_write.network_access=true",
+            "-c",
+            "sandbox_workspace_write.writable_roots="
+            + json.dumps([str(state)]),
             "--color",
             "never",
             "-o",
@@ -294,9 +343,21 @@ def write_launcher(
     path = state / "launch_unit.sh"
     env = clean_env()
     path_env = env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
-    # Keep PATH order, drop duplicates.
+    shim_dir = state / "shims"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    guard = Path(__file__).resolve().parent / "reviewer_guard.py"
+    for name in ("gh", "git"):
+        real = shutil.which(name, path=path_env) or name
+        shim = shim_dir / name
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(guard))} "
+            f"{shlex.quote(name)} {shlex.quote(str(real))} \"$@\"\n"
+        )
+        shim.chmod(0o755)
+    # Keep PATH order, drop duplicates; shims must win over the real tools.
     seen = []
-    for entry in [str(Path(exe).parent), *path_env.split(":")]:
+    for entry in [str(shim_dir), str(Path(exe).parent), *path_env.split(":")]:
         if entry and entry not in seen:
             seen.append(entry)
     path_env = ":".join(seen)
@@ -570,6 +631,15 @@ def cmd_dispatch(args) -> int:
             "--collect",
             f"--property=StandardOutput=append:{log}",
             f"--property=StandardError=append:{log}",
+            "--property=NoNewPrivileges=yes",
+            "--property=PrivateTmp=yes",
+            "--property=ProtectSystem=full",
+            "--property=ProtectKernelTunables=yes",
+            "--property=ProtectKernelModules=yes",
+            "--property=ProtectControlGroups=yes",
+            "--property=RestrictSUIDSGID=yes",
+            "--property=RestrictRealtime=yes",
+            "--property=LockPersonality=yes",
             f"--description=handle-pr reviewer {key} ({args.agent})",
             "/bin/bash",
             str(launcher),
@@ -608,13 +678,20 @@ def cmd_dispatch(args) -> int:
         return 5
 
     cgroup = pid_cgroup(main_pid)
-    identity.update({"pid": main_pid, "cgroup": cgroup, "unit_state": "active"})
+    start_time = pid_start_time(main_pid)
+    identity.update({
+        "pid": main_pid,
+        "pid_start": start_time,
+        "cgroup": cgroup,
+        "unit_state": "active",
+    })
     (state / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
     result = {
         "key": key,
         "agent": args.agent,
         "unit": unit,
         "pid": main_pid,
+        "pid_start": start_time,
         "session_id": session_id,
         "head": head,
         "cgroup": cgroup,
@@ -765,12 +842,15 @@ def _matching_units(key: str) -> list[str]:
     return units
 
 
-def _wait_dead(unit: str, pid: int, timeout: float) -> bool:
+def _wait_dead(unit: str, pid: int, timeout: float, identity: dict | None = None) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         props = unit_props(unit) if unit else {}
         active = props.get("ActiveState") in {"active", "activating", "reloading"}
-        if not active and not pid_alive(pid):
+        alive = pid_alive(pid)
+        if alive and identity is not None:
+            alive = reviewer_process_matches(pid, identity, unit)
+        if not active and not alive:
             return True
         time.sleep(0.5)
     return False
@@ -820,27 +900,32 @@ def cmd_reap(args) -> int:
     if units or recorded_pid:
         for unit in units:
             pid = int(unit_props(unit).get("MainPID") or 0) or recorded_pid
-            if not _wait_dead(unit, pid, args.timeout):
-                # Direct termination if the unit stop did not reap it.
-                for pid in {int(unit_props(unit).get("MainPID") or 0), recorded_pid}:
-                    if pid_alive(pid):
-                        try:
-                            os.kill(pid, signal.SIGTERM)
-                        except OSError:
-                            pass
+            if not _wait_dead(unit, pid, args.timeout, identity):
+                # Direct termination if the unit stop did not reap it. Only
+                # signal a PID whose start time/cgroup still identify this
+                # reviewer; a reused PID must never be killed.
+                killable = {
+                    p
+                    for p in {int(unit_props(unit).get("MainPID") or 0), recorded_pid}
+                    if p > 0 and reviewer_process_matches(p, identity, unit)
+                }
+                for kill_pid in killable:
+                    try:
+                        os.kill(kill_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
                 deadline = time.time() + min(args.timeout, 10)
                 while time.time() < deadline and any(
-                    pid_alive(p)
-                    for p in {int(unit_props(unit).get("MainPID") or 0), recorded_pid}
+                    reviewer_process_matches(p, identity, unit) for p in killable
                 ):
                     time.sleep(0.5)
-                for pid in {int(unit_props(unit).get("MainPID") or 0), recorded_pid}:
-                    if pid_alive(pid):
+                for kill_pid in killable:
+                    if reviewer_process_matches(kill_pid, identity, unit):
                         try:
-                            os.kill(pid, signal.SIGKILL)
+                            os.kill(kill_pid, signal.SIGKILL)
                         except OSError:
                             pass
-                if not _wait_dead(unit, recorded_pid, 5):
+                if not _wait_dead(unit, recorded_pid, 5, identity):
                     errors.append(f"session still alive after stop: unit={unit} pid={recorded_pid}")
 
     status = snapshot["status"]

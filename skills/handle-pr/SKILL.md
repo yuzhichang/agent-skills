@@ -7,21 +7,37 @@ description: "Run one round of upstream GitHub PR handling. Screen candidates, d
 
 Run from inside the checkout under review. Set `skill_dir` to the absolute directory containing this file and `repo_root` to the checkout root. The script resolves the GitHub repository from `upstream` (falling back to `origin`) and the account from the authenticated `gh` session.
 
-Run §§1–4 in order, once each for a review round. Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
+Pick the mode from the user's request before running anything:
 
-The orchestrator handles screening, session ownership, cleanup and reporting. Never merge, rebase or force-push a PR. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for abnormal attempts and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
+- **Review round (`§§1–4`)** — review assigned PRs, find PRs that need review, or reply to author changes. Run §§1–4 in order, once each for a review round.
+- **Merge-ready list only (`§4`)** — "list PRs ready to merge" / "merge reminders". Run only §4 and report its reminders; do not dispatch reviewers or modify PRs.
+- **Stale/CI maintenance (`Tidy stale PRs and failing CI`)** — "清理过时PRs", "处理过期PRs", or "handle open PRs whose CI is failing". Run the standalone section below instead of §§1–4; a request only about failing CI skips its stale-PR tidy step.
+
+Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
+
+The orchestrator handles screening, session ownership, cleanup and reporting. During a review round, never merge, rebase or force-push a PR; only the explicit stale-PR maintenance step below runs GitHub's Update with rebase. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for abnormal attempts and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
+
+## Prerequisites
+
+The skill needs `python3`, `git`, `gh` (authenticated), `jq`, `systemctl --user` / `systemd-run --user`, one of the CodeBuddy or Codex agent CLIs, `jscpd` 5.4.4 at `~/.local/bin/jscpd` (override with `HANDLE_PR_JSCPD`), and the `open-code-review-delegate` skill. Check them before a round:
+
+```bash
+python3 "$skill_dir/scripts/preflight_check.py"
+```
+
+Fix every `MISSING` item before dispatching; do not start a review round with a missing dependency.
 
 ## Tidy stale PRs and failing CI
 
 When the user asks to clean up stale PRs, such as `清理过时PRs` or `处理过期PRs`, or to handle open PRs whose CI is currently failing, run these standalone steps in order instead of §§1–4.
 
-1. Tidy stale PRs:
+1. Only when the request is to clean up stale PRs, tidy them:
 
 ```bash
 python3 "$skill_dir/scripts/tidy_prs.py" --repo "$repo" --apply
 ```
 
-The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs whose current head has failing CI checks and no author activity since the CI failure for 7 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old.
+The script closes PRs that are in conflict with no author comment or commit for 14 days and PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs whose current head has failing CI checks and no author activity since the CI failure for 7 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old. Skip this whole step when the request is only about failing CI, so unrelated PRs are not closed or rebased.
 
 2. Screen open PRs with currently failing CI:
 
@@ -29,14 +45,16 @@ The script closes PRs that are in conflict with no author comment or commit for 
 python3 "$skill_dir/scripts/screen_ci_failed.py" --format json
 ```
 
-The script returns every open PR whose current head has at least one failed check and no pending check. For each failed check it reports the name, conclusion, job URL, `run_id`, `job_id`, `run_attempt` and `retried` (`run_attempt > 1`). It counts only the latest run per app and check name, ignores CodeRabbit by default, and skips a PR that still has any pending check.
+The script returns every open PR whose current head has at least one failed check and no pending check. For each failed check it reports the name, conclusion, URL, `kind` (`check-run` or `status-context`), `run_id`, `job_id` (both null for a status-context), `run_attempt` and `retried`: `true` when the run was attempted more than once, `false` when it was attempted once, `null` when the attempt count could not be read. It counts only the latest run per app and check name, ignores CodeRabbit by default, skips a PR that still has any pending check, and pages through check contexts completely. PRs whose contexts cannot be read completely are returned under `inconclusive`; do not classify them from partial data and report them as unresolved for manual review.
 
-3. Handle each returned PR. Judge every failed check against the PR's changed files, discussion and failed job log:
+3. Handle each returned PR. Judge every failed check against the PR's changed files, discussion and failed job log. For `kind: check-run` use:
 
 ```bash
 gh api "repos/$repo/pulls/$n/files" --paginate
 gh run view "$run_id" --repo "$repo" --job "$job_id" --log-failed
 ```
+
+A `status-context` has no workflow run or job id; inspect its `url` and the commit status context instead, and never rerun it automatically.
 
 A failure is **unrelated** when it comes from runner or service infrastructure (no disk space, unhealthy container, network/table-creation timeout, upstream dependency) or from a file or test the PR does not touch, including a failure already present on the base branch. It is **related** when the failing test, lint, migration, build or file is part of the PR's diff or of the behavior the PR introduces. An author's or maintainer's verified explanation that a failure is unrelated is supporting evidence, not a substitute for checking the log and diff.
 
@@ -44,8 +62,9 @@ A failure is **unrelated** when it comes from runner or service infrastructure (
   ```bash
   gh api -X POST "repos/$repo/actions/runs/$run_id/rerun-failed-jobs"
   ```
-  Rerun a workflow run only when every failed check in it is unrelated. Keep writes serial and leave a short pause between them.
+  Rerun a workflow run only when every failed check in it is unrelated and `kind` is `check-run`. Keep writes serial and leave a short pause between them.
 - **Unrelated and `retried` is true:** do not rerun again. The run has already been retried and failed; include it in the report.
+- **Unrelated with `retried` null (unknown attempt) or `kind` status-context:** do not rerun automatically; report it as unresolved for manual handling.
 - **Related:** post one comment on the PR mentioning the author (`@<author>`) asking them to resolve the CI failure promptly. Name the failing checks with the failing test, file or log evidence, link the failed run, write in English, and read existing comments first so the same request is not repeated for the same head and failure. Post serially with a short pause and record the comment URL:
   ```bash
   gh api "repos/$repo/issues/$n/comments" -X POST -F body=@comment.md --jq .html_url
@@ -140,7 +159,7 @@ python3 "$skill_dir/scripts/reviewer_session.py" dispatch \
 
 ### Reviewer contract
 
-Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review except for temporary jscpd stdio sessions inside the supplied helper. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
+Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review except for temporary jscpd stdio sessions inside the supplied helper. Reviewer `gh`/`git` invocations are restricted by a launcher guard to read-only evidence commands and the publication commands documented below; stay with those documented commands. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
 
 **Read the discussion and check the assignment**
 
@@ -356,7 +375,7 @@ python3 "$skill_dir/scripts/screen_merge_ready_prs.py" --format json
 
 Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
 
-Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
+Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci` (or `ci`/`merge_oss_ci` on `infiniflow-ai/ragflow_enterprise`), at least one counted check, no failed or pending checks, `APPROVED` as my latest state-changing review on the current head, and no other human reviewer's latest state-changing review on that head being `CHANGES_REQUESTED` (bots are ignored). A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Merge reminders do not assert branch-protection or required-review readiness; GitHub mergeability only covers conflicts. Report a screening error explicitly if this step fails.
 
 ## Final response
 

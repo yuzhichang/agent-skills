@@ -92,11 +92,11 @@ class Stub:
 results = []
 
 
-def check(name, pr_data, reviews, expect, expect_reason=None, **kw):
+def check(name, pr_data, reviews, expect, expect_reason=None, repo="o/r", **kw):
     ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
     common.api = Stub(pr_data, reviews, **kw).api
     common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
-    entry, skip_reason = p2.screen_pr("o/r", 1, ME, ignore)
+    entry, skip_reason = p2.screen_pr(repo, 1, ME, ignore)
     ok = bool(entry) == expect
     if ok and expect_reason is not None:
         ok = (entry["reason"] if entry else skip_reason) == expect_reason
@@ -130,8 +130,20 @@ check("superseded failure is not a gate",
 check("latest failure blocks",
       pr(), [review(ME, "APPROVED")], False,
       runs=[run(conclusion="success"), run(conclusion="failure", started="2026-01-02T00:00:00Z")])
-check("ignores another human's changes-requested",
-      pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], True)
+check("another human's changes-requested blocks",
+      pr(), [review(ME, "APPROVED"), review("other", "CHANGES_REQUESTED")], False,
+      "another reviewer requested changes: other")
+check("other reviewer's later approval clears request", pr(), [
+      review("other", "CHANGES_REQUESTED", at="2026-01-01T00:00:00Z"),
+      review("other", "APPROVED", at="2026-01-02T00:00:00Z"),
+      review(ME, "APPROVED", at="2026-01-03T00:00:00Z"),
+      ], True)
+check("enterprise merge_oss_ci label qualifies",
+      pr(labels=[{"name": "merge_oss_ci"}]), [review(ME, "APPROVED")], True,
+      repo="infiniflow-ai/ragflow_enterprise")
+check("enterprise missing both labels blocks",
+      pr(labels=[]), [review(ME, "APPROVED")], False,
+      "missing ci/merge_oss_ci label", repo="infiniflow-ai/ragflow_enterprise")
 check("ignores changes-requested on an older sha",
       pr(), [review(ME, "APPROVED"),
              review("other", "CHANGES_REQUESTED", sha="old", at="2026-01-01T00:00:00Z")],

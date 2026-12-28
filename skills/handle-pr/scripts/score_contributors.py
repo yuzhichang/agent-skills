@@ -44,8 +44,6 @@ DEFAULT_CACHE_TTL = 7 * 24 * 3600
 DEFAULT_JOBS = 6
 DEFAULT_BATCH_SIZE = 20
 
-MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
-
 SEARCH_FIELDS = """
 number title url createdAt closedAt mergedAt state merged isDraft mergeable
 mergeStateStatus reviewDecision author{login} authorAssociation
@@ -526,10 +524,11 @@ def load_or_refresh(args, cutoff: dt.datetime, until: dt.datetime) -> dict:
     return recompute_with_cached_prs(args, cache_path, cache, cutoff, until)
 
 
-def is_maintainer(login: str | None, association: str | None, write_set: set[str]) -> bool:
-    return bool(login) and (
-        login in write_set or (association or "") in MAINTAINER_ASSOCIATIONS
-    )
+def is_maintainer(login: str | None, write_set: set[str]) -> bool:
+    """A maintainer is a collaborator with write access, as returned by the
+    collaborators permissions API. GitHub `authorAssociation` (for example
+    MEMBER) reflects organization membership, not repository write access."""
+    return bool(login) and login in write_set
 
 
 def event_time(value: str | None) -> dt.datetime | None:
@@ -588,7 +587,7 @@ def unresponsive_evidence(
         actor = event["actor"]
         if not actor or actor == author or not event["at"]:
             continue
-        if not is_maintainer(actor, event["association"], write_set):
+        if not is_maintainer(actor, write_set):
             continue
         body = event["body"]
         when = event_time(event["at"])
@@ -687,7 +686,7 @@ def duplicate_evidence(
     for node in ((pr.get("comments") or {}).get("nodes") or []):
         actor = (node.get("author") or {}).get("login") or ""
         association = node.get("authorAssociation") or ""
-        if actor == author or not is_maintainer(actor, association, write_set):
+        if actor == author or not is_maintainer(actor, write_set):
             continue
         body = " ".join((node.get("body") or "").split())
         match = DUPLICATE_DECLARED_RE.search(body)

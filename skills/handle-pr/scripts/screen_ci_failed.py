@@ -10,6 +10,9 @@ GraphQL in pages. A PR is emitted when at least one current check failed:
   - Checks whose name matches --ignore-check (CodeRabbit by default) are ignored.
   - A PR with any pending or in-progress check is skipped even when another
     check has already failed.
+  - Checks are paginated: a PR whose check contexts exceed one page is read
+    to completion, and one whose contexts cannot be read completely is listed
+    under `inconclusive` instead of using partial results.
 
 For every failed check the script records its job URL, workflow run id and job
 id, then reads the workflow run's `run_attempt` and marks `retried` when the run
@@ -62,6 +65,7 @@ query($cursor: String) {
         statusCheckRollup {
           contexts(first: @@CONTEXTS@@) {
             totalCount
+            pageInfo { hasNextPage endCursor }
             nodes {
               __typename
               ... on CheckRun {
@@ -71,6 +75,30 @@ query($cursor: String) {
               }
               ... on StatusContext { context state targetUrl updatedAt }
             }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+CONTEXTS_QUERY_TEMPLATE = """
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      statusCheckRollup {
+        contexts(first: @@CONTEXTS@@, after: $cursor) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            __typename
+            ... on CheckRun {
+              name conclusion detailsUrl completedAt startedAt status
+              databaseId
+              checkSuite { app { slug } }
+            }
+            ... on StatusContext { context state targetUrl updatedAt }
           }
         }
       }
@@ -100,6 +128,55 @@ def graphql(repo: str, cursor: str | None) -> dict:
     if data.get("errors"):
         die(f"GraphQL error: {data['errors']}")
     return data["data"]["repository"]["pullRequests"]
+
+
+def graphql_contexts(repo: str, number: int, cursor: str | None) -> dict:
+    owner, name = repo.split("/", 1)
+    query = CONTEXTS_QUERY_TEMPLATE.replace("@@CONTEXTS@@", str(CONTEXTS_PER_PR))
+    args = [
+        "api", "graphql",
+        "-f", f"query={query}",
+        "-F", f"owner={owner}",
+        "-F", f"name={name}",
+        "-F", f"number={number}",
+    ]
+    if cursor:
+        args += ["-F", f"cursor={cursor}"]
+    data = json.loads(gh(args))
+    if data.get("errors"):
+        raise ValueError(f"GraphQL error: {data['errors']}")
+    rollup = (((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get(
+        "statusCheckRollup"
+    ) or {}
+    return rollup.get("contexts") or {}
+
+
+def complete_contexts(repo: str, pr: dict) -> tuple[list[dict] | None, str]:
+    """Return all check-context nodes for a PR, or None when incomplete."""
+    rollup = pr.get("statusCheckRollup") or {}
+    contexts = rollup.get("contexts") or {}
+    nodes = list(contexts.get("nodes") or [])
+    total = contexts.get("totalCount")
+    if not isinstance(total, int) or len(nodes) >= total:
+        return nodes, ""
+    page = contexts.get("pageInfo") or {}
+    cursor = page.get("endCursor")
+    seen_cursors = set()
+    while len(nodes) < total:
+        if not page.get("hasNextPage") or not cursor or cursor in seen_cursors:
+            return None, "contexts truncated without a next page"
+        seen_cursors.add(cursor)
+        try:
+            contexts = graphql_contexts(repo, pr.get("number"), cursor)
+        except (SystemExit, ValueError, KeyError, TypeError) as exc:
+            return None, f"context page read failed: {exc}"
+        nodes.extend(contexts.get("nodes") or [])
+        page = contexts.get("pageInfo") or {}
+        cursor = page.get("endCursor")
+        latest_total = contexts.get("totalCount")
+        if isinstance(latest_total, int):
+            total = latest_total
+    return nodes, ""
 
 
 def _check_record(node: dict) -> dict | None:
@@ -200,6 +277,7 @@ def summarize_pr(pr: dict, ignore_re: "re.Pattern[str]") -> tuple[dict | None, s
                 "name": item["name"],
                 "conclusion": item["conclusion"],
                 "url": item["url"],
+                "kind": "check-run" if run_id is not None else "status-context",
                 "run_id": run_id,
                 "job_id": job_id,
                 "completed_at": item.get("completed_at") or "",
@@ -222,18 +300,40 @@ def summarize_pr(pr: dict, ignore_re: "re.Pattern[str]") -> tuple[dict | None, s
     }, ""
 
 
-def fetch_failed_prs(repo: str, ignore_re: "re.Pattern[str]") -> tuple[int, list[dict]]:
+def fetch_failed_prs(
+    repo: str, ignore_re: "re.Pattern[str]"
+) -> tuple[int, list[dict], list[dict]]:
     cursor = None
     total = 0
     seen = 0
     entries: list[dict] = []
+    inconclusive: list[dict] = []
     while True:
         page = graphql(repo, cursor)
         total = page.get("totalCount") or 0
         nodes = page.get("nodes") or []
         seen += len(nodes)
         for pr in nodes:
-            entry, _reason = summarize_pr(pr, ignore_re)
+            full_nodes, reason = complete_contexts(repo, pr)
+            if full_nodes is None:
+                inconclusive.append({
+                    "number": pr.get("number"),
+                    "title": pr.get("title") or "",
+                    "url": pr.get("url") or "",
+                    "reason": reason,
+                })
+                continue
+            complete_pr = {
+                **pr,
+                "statusCheckRollup": {
+                    **(pr.get("statusCheckRollup") or {}),
+                    "contexts": {
+                        **((pr.get("statusCheckRollup") or {}).get("contexts") or {}),
+                        "nodes": full_nodes,
+                    },
+                },
+            }
+            entry, _reason = summarize_pr(complete_pr, ignore_re)
             if entry:
                 entries.append(entry)
         info = page.get("pageInfo") or {}
@@ -241,7 +341,8 @@ def fetch_failed_prs(repo: str, ignore_re: "re.Pattern[str]") -> tuple[int, list
             break
         cursor = info.get("endCursor")
     entries.sort(key=lambda item: item["number"])
-    return total, entries
+    inconclusive.sort(key=lambda item: item["number"])
+    return total, entries, inconclusive
 
 
 def enrich_run_attempts(repo: str, prs: list[dict], jobs: int) -> None:
@@ -272,7 +373,7 @@ def enrich_run_attempts(repo: str, prs: list[dict], jobs: int) -> None:
             run_id = fc.get("run_id")
             attempt = attempts.get(run_id) if run_id is not None else None
             fc["run_attempt"] = attempt
-            fc["retried"] = bool(attempt is not None and attempt > 1)
+            fc["retried"] = (attempt > 1) if attempt is not None else None
 
 
 def render_text(result: dict) -> str:
@@ -291,15 +392,18 @@ def render_text(result: dict) -> str:
         lines.append(f"    {item['url']}")
         lines.append(f"    head {item['head_sha'][:9]}  {check_line}")
         for fc in item["failed_checks"]:
-            attempt = (
-                f"  attempt {fc['run_attempt']}"
-                if fc.get("run_attempt") is not None
-                else ""
-            )
+            if fc.get("run_attempt") is not None:
+                attempt = f"  attempt {fc['run_attempt']}"
+            else:
+                attempt = "  attempt unknown"
             lines.append(
                 f"    - {fc['name']} ({fc['conclusion']})"
                 f"{attempt}  {fc['url']}"
             )
+    for item in result.get("inconclusive") or []:
+        lines.append(
+            f"  #{item['number']}  {item['title']}  [inconclusive: {item['reason']}]"
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -321,7 +425,7 @@ def main() -> None:
     repo = resolve_repo()
     user = resolve_user()
     ignore_re = re.compile(args.ignore_check)
-    total, prs = fetch_failed_prs(repo, ignore_re)
+    total, prs, inconclusive = fetch_failed_prs(repo, ignore_re)
     enrich_run_attempts(repo, prs, args.jobs)
     result = {
         "repo": repo,
@@ -329,6 +433,7 @@ def main() -> None:
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "open_prs": total,
         "prs": prs,
+        "inconclusive": inconclusive,
     }
     if args.format == "text":
         sys.stdout.write(render_text(result))

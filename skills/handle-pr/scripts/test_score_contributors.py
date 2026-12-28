@@ -98,6 +98,18 @@ timely = pr(
 r = sc.compute_scores({"202": timely}, {}, MAINT, NOW, 7, 14, 5, "o/r")
 assert by_author(r, "alice")["score"] == 0
 
+# org member association without write permission is not a maintainer
+org_only = pr(
+    204,
+    comments={"nodes": [comment("orgmember", "2026-12-01T00:00:00Z",
+                                "Please fix the CI error promptly.", assoc="MEMBER")]},
+    commits={"nodes": [{"commit": {"committedDate": "2026-12-12T00:00:00Z", "author": {"user": {"login": "alice"}}}}]},
+)
+r = sc.compute_scores({"204": org_only}, {}, MAINT, NOW, 7, 14, 5, "o/r")
+assert by_author(r, "alice")["score"] == 0
+assert not sc.is_maintainer("orgmember", set(MAINT))
+assert sc.is_maintainer("maint", set(MAINT))
+
 # open conflicting PR stale >14 days -> -1
 stale = pr(203, mergeable="CONFLICTING", createdAt="2026-11-01T00:00:00Z")
 r = sc.compute_scores({"203": stale}, {}, MAINT, NOW, 7, 14, 5, "o/r")

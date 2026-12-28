@@ -8,6 +8,7 @@ Without a usable diff or baseline, the reviewer must establish the regression.
 import ast
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -67,7 +68,9 @@ TEST_PATH = re.compile(
     r"|(_test\.go|(^|[./])(spec|test)\.[cm]?[jt]sx?|_test\.py)$|(^|/)test_[^/]+\.py$",
     re.IGNORECASE,
 )
-JSCPD = Path.home() / ".local/bin/jscpd"
+JSCPD = Path(
+    os.environ.get("HANDLE_PR_JSCPD", str(Path.home() / ".local/bin/jscpd"))
+)
 SCAN_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 # Function extractors and component script blocks in jscpd 5.4.4.

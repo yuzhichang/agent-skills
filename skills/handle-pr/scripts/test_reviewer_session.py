@@ -114,7 +114,10 @@ def test_codex_invocation():
         assert sid is None
         assert argv[1] == "exec"
         assert "-C" in argv and "/tmp/tree" in argv
-        assert "--dangerously-bypass-approvals-and-sandbox" in argv
+        assert "--dangerously-bypass-approvals-and-sandbox" not in argv
+        assert "--sandbox" in argv and "workspace-write" in argv
+        assert any("sandbox_workspace_write.network_access=true" in a for a in argv)
+        assert any("sandbox_workspace_write.writable_roots=" in a for a in argv)
         assert argv[-1] == "-"
     finally:
         os.environ.clear()
@@ -160,6 +163,10 @@ def test_launcher_passes_prompt_and_cleans_env():
         assert "exit \"$rc\"" in text
         # finish runs after leaving the worktree it is about to remove
         assert text.index(f"cd {state} || cd /") < text.index(" finish --state-dir ")
+        # gh/git shims are installed and come before the real tools in PATH.
+        assert (state / "shims" / "gh").is_file()
+        assert (state / "shims" / "git").is_file()
+        assert str(state / "shims") in text
 
         launcher2 = rs.write_launcher(
             state=state,
@@ -228,6 +235,39 @@ def test_finish_records_outcome_and_cleans_state():
 def test_pid_alive():
     assert rs.pid_alive(os.getpid())
     assert not rs.pid_alive(99999999)
+
+
+def test_reviewer_process_identity_rejects_reused_pid():
+    me = os.getpid()
+    identity = {
+        "pid": me,
+        "cgroup": rs.pid_cgroup(me),
+        "pid_start": rs.pid_start_time(me),
+    }
+    assert rs.reviewer_process_matches(me, identity, "")
+    stale = dict(identity, pid_start="1")
+    assert not rs.reviewer_process_matches(me, stale, "")
+    wrong_cgroup = dict(identity, cgroup="/user.slice/other.service")
+    if identity["cgroup"]:
+        assert not rs.reviewer_process_matches(me, wrong_cgroup, "")
+    assert not rs.reviewer_process_matches(99999999, identity, "")
+    no_start = dict(identity)
+    no_start.pop("pid_start")
+    assert not rs.reviewer_process_matches(me, no_start, "")
+
+
+def test_reap_does_not_kill_reused_pid():
+    # An identity whose pid matches a live process with a different start time
+    # must never be signalled by reap.
+    me = os.getpid()
+    identity = {
+        "key": "k-1",
+        "pid": me,
+        "pid_start": "1",
+        "cgroup": rs.pid_cgroup(me),
+        "worktree": "/tmp/nonexistent-worktree",
+    }
+    assert not rs.reviewer_process_matches(me, identity, "pr-review-k-1-deadbeef")
 
 
 def main():

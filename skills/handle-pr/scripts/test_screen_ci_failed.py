@@ -145,6 +145,12 @@ check("legacy status failure is selected",
 entry, _ = ci.summarize_pr(
     graphql_pr(nodes=[status_ctx("buildkite", "PENDING")]), IGNORE)
 check("legacy pending status does not select the PR", entry is None)
+entry, _ = ci.summarize_pr(graphql_pr(nodes=[status_ctx("buildkite", "FAILURE")]), IGNORE)
+check("legacy status failure has kind status-context",
+      entry is not None and entry["failed_checks"][0]["kind"] == "status-context")
+entry, _ = ci.summarize_pr(graphql_pr(nodes=[checkrun("tests")]), IGNORE)
+check("check-run failure has kind check-run",
+      entry is not None and entry["failed_checks"][0]["kind"] == "check-run")
 
 # Multiple failed checks are listed in name order and share one run id cleanly.
 entry, _ = ci.summarize_pr(
@@ -167,6 +173,8 @@ class StubApi:
             return {"run_attempt": 2}
         if path.endswith("/actions/runs/11"):
             return {"run_attempt": 1}
+        if path.endswith("/actions/runs/12"):
+            return {"run_attempt": None}
         raise AssertionError(path)
 
 
@@ -181,6 +189,7 @@ try:
                 {"run_id": 10, "run_attempt": None, "retried": None},
                 {"run_id": 11, "run_attempt": None, "retried": None},
                 {"run_id": None, "run_attempt": None, "retried": None},
+                {"run_id": 12, "run_attempt": None, "retried": None},
             ],
         }
     ]
@@ -188,13 +197,40 @@ try:
     fcs = prs[0]["failed_checks"]
     check("enrichment records run_attempt", fcs[0]["run_attempt"] == 2 and fcs[1]["run_attempt"] == 1)
     check("enrichment flags retried after attempt 1", fcs[0]["retried"] is True and fcs[1]["retried"] is False)
+    check("unknown run_attempt stays unknown, not false",
+          fcs[3]["run_attempt"] is None and fcs[3]["retried"] is None)
+    check("legacy check without run stays unknown",
+          fcs[2]["run_attempt"] is None and fcs[2]["retried"] is None)
     check("enrichment deduplicates run reads",
           sorted(stub.calls) == [
               "repos/o/r/actions/runs/10",
               "repos/o/r/actions/runs/11",
+              "repos/o/r/actions/runs/12",
           ])
 finally:
     ci.api = old_api
+
+# Context pagination: a truncated first page is completed from the next page.
+old_gc = ci.graphql_contexts
+try:
+    pr = graphql_pr(nodes=[checkrun("a"), checkrun("b")])
+    pr["statusCheckRollup"]["contexts"].update({
+        "nodes": [checkrun("a")],
+        "totalCount": 2,
+        "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+    })
+    ci.graphql_contexts = lambda repo, number, cursor: {
+        "nodes": [checkrun("b")], "totalCount": 2,
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+    }
+    nodes, reason = ci.complete_contexts("o/r", pr)
+    check("contexts pagination returns every context",
+          nodes is not None and len(nodes) == 2 and reason == "")
+    ci.graphql_contexts = lambda repo, number, cursor: (_ for _ in ()).throw(SystemExit(1))
+    nodes, reason = ci.complete_contexts("o/r", pr)
+    check("unreadable contexts page is inconclusive", nodes is None and "failed" in reason)
+finally:
+    ci.graphql_contexts = old_gc
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
