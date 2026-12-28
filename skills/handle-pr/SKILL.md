@@ -356,7 +356,7 @@ python3 "$skill_dir/scripts/screen_merge_ready_prs.py" --format json
 
 Run immediately after §3, including on a quiet round. Use only this screen's `prs` and include every reminder, even if reported previously. The screen reflects approvals visible when it runs. A later publication can qualify on a future screen.
 
-Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks and titles containing the word `CE`. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
+Both screening scripts skip a title containing the word `WIP` like a draft. Phase 2 also excludes declared stacks. It requires `ci`, at least one counted check, no failed or pending checks, and `APPROVED` as the latest state-changing review by this account on the current head. A later `COMMENTED` leaves the last `APPROVED` or `CHANGES_REQUESTED` in force. Report a screening error explicitly if this step fails.
 
 ## Final response
 
@@ -367,6 +367,6 @@ Use one line per in-flight reviewer, one line per abnormal attempt and one line 
 3. **In flight** — current sessions and elapsed time at the snapshot. Empty text is `No reviewers running.`
 4. **Merge reminders** — check status for every Phase 2 result. List only entries present in this round's Phase 2 screen output (`prs`); never carry over, reuse or restate reminders from earlier rounds, and do not list a PR that is merged or closed now (Phase 2 excludes closed and merged PRs, so it is not in this round's result). Empty text is `No merge reminders.`
 
-Derive every report section from this round's own outputs: abnormal entries from local status files and outcome records, in-flight entries from the post-dispatch snapshot, deferred entries from the current Phase 1 screen, and merge reminders only from the current Phase 2 screen. Do not repeat results or reminders from earlier rounds.
+Derive every report section from this round's own outputs: abnormal entries from local status files and outcome records, in-flight entries from the post-dispatch snapshot, deferred entries from the current Phase 1 screen, and merge reminders only from the current Phase 2 screen. Do not repeat results or reminders from earlier rounds. Never include previous rounds' reviewer results or outcome summaries, and never add notes about the CI/check status, approval state or merge state of PRs that are not part of this round's four sections; report only this round's Abnormal, Deferred, In flight and Merge reminders entries.
 
 When both screens succeed, Phase 1 is empty, there are no reviewer sessions, abnormal entries or orphaned state and no deferred PRs, show only **Merge reminders** if any qualify. If Phase 2 is also empty, respond with exactly `No PRs reviewed this round.` In every other case, include all four sections in order.

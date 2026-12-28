@@ -152,13 +152,8 @@ check("wip title is case-insensitive",
       pr(title="wip: still drafting"), [review(ME, "APPROVED")], False)
 check("title with wip inside a word is not WIP",
       pr(title="swipe gesture support"), [review(ME, "APPROVED")], True)
-check("CE title is never a merge reminder",
-      pr(title="feat: add CE connector"), [review(ME, "APPROVED")], False)
-check("ce title is case-insensitive",
-      pr(title="fix(ce): enterprise parsing"), [review(ME, "APPROVED")], False,
-      "CE in title")
-check("title with ce inside a word is not CE",
-      pr(title="fix: ceil function"), [review(ME, "APPROVED")], True)
+check("CE title is merge-ready like any other",
+      pr(title="feat: add CE connector"), [review(ME, "APPROVED")], True)
 check("stacked-on is never a merge reminder",
       pr(body="Stacked on #20856. Until that merges, this diff includes it."),
       [review(ME, "APPROVED")], False,
