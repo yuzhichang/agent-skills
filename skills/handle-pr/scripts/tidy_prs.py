@@ -575,7 +575,7 @@ def main() -> int:
     resolve_mergeability(prs)
     log(f"open PRs: {len(prs)}")
 
-    _, failing_entries = fetch_failed_prs(REPO, re.compile(DEFAULT_IGNORE_CHECK))
+    _, failing_entries, _ = fetch_failed_prs(REPO, re.compile(DEFAULT_IGNORE_CHECK))
     failing_by_number = {entry["number"]: entry for entry in failing_entries}
     log(f"CI-failing PRs: {len(failing_by_number)}")
 
