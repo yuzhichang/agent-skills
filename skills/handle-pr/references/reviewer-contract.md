@@ -91,7 +91,7 @@ Use `reviewCase` to verify pending rows.
 - **Dead code** applies only to Python and JS/TS variants including JSX, TSX and Vue, Svelte and Astro scripts. Verify newly unused files, imports, exports or symbols against entry points, aliases, conditional builds, dynamic loading, registration, tests, stubs and public APIs. Trace removals through the caller chain. Exclude Go.
 - **Uncertain matches** require manual comparison. Check function bodies, nested callbacks, renamed or moved code and both clone ranges. In `full` mode, check `fallbackReason` and establish PR attribution manually. For `delta=unknown` or missing baseline evidence, prove a regression before blocking. Record analysis gaps, continue reviewing and apply the missing-evidence rule. Withhold a code verdict if required commits remain unavailable.
 
-On both tracks, cite the baseline SHA, old and new values or evidence of a new finding, paths, lines, thresholds and an actionable fix. Publish `REQUEST_CHANGES` for any new blocker under the publication guard. Recheck earlier findings under this policy, including on an empty diff. For findings outside the latest range, rerun with the verified merge base as `from` and inspect their locations. Withdraw earlier metric blockers when comparison shows no regression. Link and answer pending replies.
+On both tracks, cite the baseline SHA, old and new values or evidence of a new finding, paths, lines, thresholds and an actionable fix. Publish `REQUEST_CHANGES` for any new blocker under the publication guard. Recheck earlier findings under this policy, including on an empty diff. For findings outside the latest range, rerun with the verified merge base as `from` and inspect their locations. Withdraw earlier metric blockers when comparison shows no regression. Link and answer pending replies. Record the helper run and its structural duplication result in the required **Duplication checks** section of the review body, including when there are zero findings.
 
 1. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
 2. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
@@ -116,6 +116,8 @@ Report material duplication as a design-quality finding, citing both implementat
 | Same low-level operation or invariant, but different responsibilities, input contracts or tolerances | Do not report |
 
 Apply this check to bug-fix and feature reviews alike. Do not flag legitimate independent implementations merely because they share a primitive operation or enforce a similar low-level invariant.
+
+Search scope must reach beyond the changed file's package where the same responsibility could live in shared utilities, SDK/base classes, sibling modules or another language implementation. Record the responsibilities checked, the search paths/patterns used, each candidate considered and the comparison outcome in the required **Duplication checks** section of the review body. If no existing equivalent exists, say so explicitly; if the change is docs-only or has no substantive implementation change, state that. Do not publish without recording the semantic duplication result.
 
 **Example checks**
 
@@ -158,6 +160,17 @@ If any such comment remains unresolved (neither resolved nor author-deferred), d
 
 **Review summary**
 
+Every review body must include a **Duplication checks** section, including when a check found nothing. Record both checks explicitly:
+
+```markdown
+### Duplication checks
+
+- **Structural duplication:** metrics helper mode `<diff|full>`, `<changeset>` / baseline `<sha>`; confirmed `<n>`, needsReview `<n>` (reviewed `<n>`), gaps `<none or detail>`. Findings: `<none or list with paths/lines>`.
+- **Semantic duplication:** responsibilities checked: `<...>`; search scope: `<paths/modules/patterns>`; candidates compared: `<existing implementation(s) and contract comparison, or none found>`; conclusion: `<no existing equivalent implementation / P2 or P1 finding with reusable target>`.
+```
+
+Use `not applicable: no substantive implementation changed` or `not applicable: docs-only change` with the reason for either bullet when it does not apply. A review that omits either check or reports only "0 metrics findings" without the semantic search scope is incomplete and must not be published as complete.
+
 For features, group the result under **Blocking Issues**, **Suggestions** and **Trade-offs** as applicable. Label each finding by dimension (correctness, design quality, product value or product trade-off) and severity. Put verified P0/P1 blockers in Blocking Issues and P2 and any useful P3 in Suggestions. Use Trade-offs for concrete consequences and open product decisions. Omit empty sections and avoid repeating an issue. Suggestions and questions about product preferences allow approval and require no author response, including on follow-up.
 
 For either track, hold approval for missing evidence only when a specific gap prevents verification of the target scenario, the agreed behavior or a material risk. Explain which check depends on the answer. For example, conflicting access rules in the PR and issue warrant asking which roles must be allowed before judging the implementation.
@@ -173,7 +186,7 @@ For either track, hold approval for missing evidence only when a specific gap pr
 | Same head, active change request already covers every remaining blocker | Concise `COMMENT` answering the author's new points and linking the original findings | `approve=no label=no incomplete=blocker:<remaining blocker>` |
 | Material evidence is missing, with no verified blocker | `COMMENT` requesting the precise evidence through a supported entry point | `approve=no label=no incomplete=<missing evidence>` |
 | An other review bot's major+/P1+ comment thread is unresolved (neither resolved nor author-deferred) | `REQUEST_CHANGES` when the finding is a verified blocker on the current head; otherwise `COMMENT` recording the unresolved bot finding | `approve=no label=no incomplete=blocker:<bot finding>` |
-| Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved, every other review bot's major+/P1+ comment thread settled (resolved or author-deferred), and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
+| Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved, every other review bot's major+/P1+ comment thread settled (resolved or author-deferred), both duplication checks recorded in the review body, and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
 | Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
 
 **Publish and finish**
