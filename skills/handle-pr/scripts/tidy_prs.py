@@ -154,7 +154,11 @@ def fetch_open_prs() -> list[dict]:
         if not prs["pageInfo"]["hasNextPage"]:
             break
         cursor = prs["pageInfo"]["endCursor"]
-    assert total == len(nodes)
+    if total != len(nodes):
+        log(
+            f"warning: open PR total changed during pagination "
+            f"({total} reported, {len(nodes)} fetched); continuing"
+        )
     return nodes
 
 
