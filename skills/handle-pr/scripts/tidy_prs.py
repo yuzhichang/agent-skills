@@ -14,10 +14,10 @@ The default mode is a dry-run; pass --apply to perform writes. `--repo
 OWNER/NAME` selects the repository and otherwise resolves it from the current
 `gh` repository context. Mutating calls are serial and rate-limited.
 
-In --apply mode, a successful run records the repository and completion time in
-`$XDG_CACHE_HOME/handle-pr/tidy_prs.json` (default:
-`~/.cache/handle-pr/tidy_prs.json`). A repository whose last apply was
-within the past 24 hours is skipped.
+PR activity details (reviews, comments, commits and timelines) are cached in
+`$XDG_CACHE_HOME/handle-pr/tidy_prs_cache.json` (default:
+`~/.cache/handle-pr/tidy_prs_cache.json`) and reused while the PR's `updatedAt`
+and head SHA are unchanged.
 """
 
 from __future__ import annotations
@@ -55,7 +55,6 @@ NOW = dt.datetime.now(dt.timezone.utc)
 CUTOFF_14D = NOW - dt.timedelta(days=14)
 CUTOFF_7D = NOW - dt.timedelta(days=7)
 CUTOFF_3D = NOW - dt.timedelta(days=3)
-APPLY_INTERVAL = dt.timedelta(hours=24)
 
 TRANSIENT_MARKERS = (
     "HTTP 502",
@@ -218,8 +217,37 @@ def rest_paginated(path: str, per_page: int = 100) -> list[dict]:
     return out
 
 
-def fetch_pr_activity_details(pr_numbers: list[int]) -> dict[int, dict]:
-    """Fetch reviews, dismissals, comments, commits and review comments."""
+def fetch_pr_activity_details(
+    pr_numbers: list[int],
+    pr_meta: dict[int, dict] | None = None,
+    cached_details: dict[str, dict] | None = None,
+) -> dict[int, dict]:
+    """Fetch reviews, dismissals, comments, commits and review comments.
+
+    Entries in `cached_details` whose `updatedAt` and `headRefOid` match the
+    current PR metadata are reused without an API call.
+    """
+    details: dict[int, dict] = {}
+    pending: list[int] = []
+    reused = 0
+    for n in pr_numbers:
+        meta = (pr_meta or {}).get(n) or {}
+        cached = (cached_details or {}).get(str(n))
+        if (
+            isinstance(cached, dict)
+            and cached.get("updatedAt") == meta.get("updatedAt")
+            and cached.get("headRefOid") == meta.get("headRefOid")
+            and isinstance(cached.get("detail"), dict)
+        ):
+            details[n] = cached["detail"]
+            reused += 1
+        else:
+            pending.append(n)
+    if pr_numbers:
+        log(f"PR activity cache: reusing {reused}, fetching {len(pending)}")
+    pr_numbers = pending
+    if not pr_numbers:
+        return details
     fields = """
       number
       reviews(last: 100) {
@@ -255,7 +283,6 @@ def fetch_pr_activity_details(pr_numbers: list[int]) -> dict[int, dict]:
         }
       }
     """
-    details: dict[int, dict] = {}
     batch_size = 10
     for start in range(0, len(pr_numbers), batch_size):
         batch = pr_numbers[start : start + batch_size]
@@ -494,34 +521,55 @@ def update_with_rebase(number: int, apply: bool) -> str:
     return "failed"
 
 
-def state_file_path() -> Path:
+CACHE_VERSION = 1
+
+
+def cache_file_path() -> Path:
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache"
     )
-    return Path(base) / "handle-pr" / "tidy_prs.json"
+    return Path(base) / "handle-pr" / "tidy_prs_cache.json"
 
 
-def load_state(path: Path) -> dict[str, str]:
+def load_detail_cache(path: Path, repo_key: str) -> dict[str, dict]:
     try:
         with path.open(encoding="utf-8") as handle:
             data = json.load(handle)
     except FileNotFoundError:
         return {}
     except (OSError, json.JSONDecodeError) as exc:
-        log(f"warning: ignoring unreadable state file {path}: {exc}")
+        log(f"warning: ignoring unreadable cache file {path}: {exc}")
         return {}
-    if not isinstance(data, dict):
-        log(f"warning: ignoring malformed state file {path}")
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
         return {}
-    return {str(k).lower(): str(v) for k, v in data.items()}
+    repos = data.get("repos")
+    repo_cache = repos.get(repo_key) if isinstance(repos, dict) else None
+    prs = repo_cache.get("prs") if isinstance(repo_cache, dict) else None
+    if not isinstance(prs, dict):
+        return {}
+    return {str(k): v for k, v in prs.items() if isinstance(v, dict)}
 
 
-def save_state(path: Path, state: dict[str, str]) -> None:
+def save_detail_cache(path: Path, repo_key: str, entries: dict[str, dict]) -> None:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+        data = {}
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        repos = {}
+    repo_cache = repos.get(repo_key)
+    if not isinstance(repo_cache, dict):
+        repo_cache = {}
+    repo_cache["prs"] = entries
+    repos[repo_key] = repo_cache
+    data = {"version": CACHE_VERSION, "repos": repos}
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -544,36 +592,12 @@ def main() -> int:
         ).strip()
     set_repo(repo)
     apply = args.apply
-    state_path = state_file_path()
-    state: dict[str, str] = {}
     repo_key = REPO.lower()
     log(f"repo={REPO} mode={'APPLY' if apply else 'DRY-RUN'} now={NOW.isoformat()}")
-    if apply:
-        state = load_state(state_path)
-        last_raw = state.get(repo_key)
-        if last_raw:
-            try:
-                last_apply = parse_time(last_raw)
-            except ValueError:
-                log(f"warning: ignoring invalid state timestamp {last_raw!r}")
-            else:
-                if NOW - last_apply <= APPLY_INTERVAL:
-                    log(
-                        f"skipping {REPO}: last apply was at "
-                        f"{last_apply.isoformat()} (within 24h)"
-                    )
-                    summary = {
-                        "repo": REPO,
-                        "mode": "apply",
-                        "skipped": True,
-                        "last_apply": last_apply.isoformat(),
-                    }
-                    log("\nRESULT_JSON=" + json.dumps(summary, sort_keys=True))
-                    return 0
-
     prs = fetch_open_prs()
     resolve_mergeability(prs)
     log(f"open PRs: {len(prs)}")
+    pr_by_number = {p["number"]: p for p in prs}
 
     _, failing_entries, _ = fetch_failed_prs(REPO, re.compile(DEFAULT_IGNORE_CHECK))
     failing_by_number = {entry["number"]: entry for entry in failing_entries}
@@ -590,7 +614,32 @@ def main() -> int:
         | {p["number"] for p in conflict_prs}
         | set(failing_by_number)
     )
-    details = fetch_pr_activity_details(detail_numbers) if detail_numbers else {}
+    cache_path = cache_file_path()
+    cached_details = load_detail_cache(cache_path, repo_key)
+    pr_meta = {
+        n: {
+            "updatedAt": pr_by_number[n].get("updatedAt"),
+            "headRefOid": pr_by_number[n].get("headRefOid"),
+        }
+        for n in detail_numbers
+    }
+    details = (
+        fetch_pr_activity_details(detail_numbers, pr_meta, cached_details)
+        if detail_numbers
+        else {}
+    )
+    if detail_numbers:
+        cache_entries = {}
+        for n in detail_numbers:
+            detail = details.get(n)
+            if not isinstance(detail, dict):
+                continue
+            cache_entries[str(n)] = {
+                "updatedAt": pr_meta[n]["updatedAt"],
+                "headRefOid": pr_meta[n]["headRefOid"],
+                "detail": detail,
+            }
+        save_detail_cache(cache_path, repo_key, cache_entries)
     conflicted = [
         p
         for p in conflict_prs
@@ -636,7 +685,6 @@ def main() -> int:
         pr["number"] for pr, _ in stale_changes
     }
     ci_failed_candidates = []
-    pr_by_number = {p["number"]: p for p in prs}
     for number, entry in sorted(failing_by_number.items()):
         if number in scheduled_close:
             continue
@@ -707,12 +755,6 @@ def main() -> int:
     log("\n[rule 4 summary]")
     for status, numbers in sorted(results.items()):
         log(f"  {status}: {len(numbers)}")
-
-    if apply:
-        completed_at = dt.datetime.now(dt.timezone.utc)
-        state[repo_key] = completed_at.isoformat().replace("+00:00", "Z")
-        save_state(state_path, state)
-        log(f"recorded apply for {REPO} at {state[repo_key]} in {state_path}")
 
     summary = {
         "repo": REPO,
