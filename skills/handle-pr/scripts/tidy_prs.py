@@ -618,8 +618,8 @@ def main() -> int:
     cached_details = load_detail_cache(cache_path, repo_key)
     pr_meta = {
         n: {
-            "updatedAt": pr_by_number[n].get("updatedAt"),
-            "headRefOid": pr_by_number[n].get("headRefOid"),
+            "updatedAt": pr_by_number.get(n, {}).get("updatedAt"),
+            "headRefOid": pr_by_number.get(n, {}).get("headRefOid"),
         }
         for n in detail_numbers
     }
