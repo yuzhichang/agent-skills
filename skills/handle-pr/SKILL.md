@@ -205,7 +205,7 @@ Apply all three checks to every bug-fix PR before detailed review. Inspect enoug
 
   Do not accept the author's root cause assertion without verification. If the explanation is inaccurate, incomplete or unsupported, identify the discrepancy and request clarification or evidence. Do not require the reviewer to independently perform the author's root cause investigation. A behavior-preserving refactor has no defect root cause; verify its stated design problem instead.
 - **Focused objective and scope.** Require one problem and one outcome. Split off unrelated fixes, features, refactors or compatibility layers. Include changes across callers needed to deliver the outcome.
-- **Minimal design.** Check reuse of the owning code's state, helpers, components and APIs. Flag parallel implementations, bespoke state machines, speculative abstractions or shared rewrites when a smaller design delivers the same verified outcome. Identify that alternative and the contracts it preserves.
+- **Minimal design.** Check reuse of the owning code's state, helpers, components and APIs, and run the semantic duplication check below across the wider codebase. Flag parallel implementations, bespoke state machines, speculative abstractions or shared rewrites when a smaller design delivers the same verified outcome. Identify that alternative and the contracts it preserves.
 
 **Requirement analysis**
 
@@ -254,13 +254,33 @@ On both tracks, cite the baseline SHA, old and new values or evidence of a new f
 
 1. **Verify open findings on every follow-up.** Use the full review history, including older review bodies, inline threads, and subsequent replies, to list every substantive finding or evidence request that still lacks a verified resolution. Check each item individually against the current head and any author or maintainer evidence. Inspect the relevant code and callers even when they fall outside the assigned `changeset`, the latest review omits the item, or the author has not replied. Apply this check to every follow-up, including head-only updates and replies on an unchanged head. Three things settle a finding equivalently: the PR description lists it under out of scope, the author replies with a reason scoping it out of this PR, or a maintainer approves a scope change. Deferral is appropriate for unrelated follow-up work. A defect that prevents the PR from delivering its agreed behavior requires a fix.
 2. **Prove the effect through the real entry point.** Review the assigned `changeset` for changed code. Read unchanged callers, tests, and the target branch as evidence. Follow the value or action from its source through each relevant boundary to the observable result. Verify that the value can actually reach the changed code, and check representative edge cases and other callers of changed behavior. Inspect what tests assert and which entry point they exercise. Describe static evidence as static analysis, and identify any runtime evidence supplied by the author or maintainer separately.
-3. **Check correctness and design quality.** Verify the acceptance criteria, security, data integrity, performance, failure paths, fallback behavior and resource lifetimes. Review API contracts, ownership, abstractions and extension points. Compare the change with a smaller complete solution using existing state, helpers or APIs. Verify the root cause explanation provided by the author against the implementation and supporting evidence, and check invariants across callers for refactors. Account for configuration and deployment changes. Prefer regression evidence through the owning entry point.
+3. **Check correctness and design quality.** Verify the acceptance criteria, security, data integrity, performance, failure paths, fallback behavior and resource lifetimes. Review API contracts, ownership, abstractions and extension points. Compare the change with a smaller complete solution using existing state, helpers or APIs, and check for existing implementations of the same responsibility under `Semantic duplication and existing implementation reuse`. Verify the root cause explanation provided by the author against the implementation and supporting evidence, and check invariants across callers for refactors. Account for configuration and deployment changes. Prefer regression evidence through the owning entry point.
 4. **Check the affected area.** For API changes, check compatibility with existing callers and ease of use. For performance changes, verify the claimed gains against the supplied evidence. For infrastructure changes, weigh operational benefits against added complexity.
+
+**Semantic duplication and existing implementation reuse**
+
+jscpd and the metrics helper only detect structural duplication (exact clones, Type-2 clones and token similarity). For every substantive new or modified implementation, also check whether the PR introduces logic the repository already provides, regardless of differences in function names, APIs, control flow or algorithms:
+
+1. **Identify the logic.** State the responsibility, invariant or behavior each substantive change provides: the problem solved, input domain, boundary conditions and observable behavior.
+2. **Search for existing implementations.** Look for the same invariant, validation rule, transformation, boundary condition, error recovery or algorithm across the codebase, not only by symbol name. Use code search, callers, existing tests and history to find candidates.
+3. **Compare behavior and contracts.** For each candidate compare responsibility, invariant, input domain, edge cases, failure semantics and ownership. Establish behavioral overlap before reporting.
+
+Report material duplication as a design-quality finding, citing both implementations and their behavioral overlap, with a concrete recommendation to reuse, consolidate or extend the existing implementation. Judge severity as follows:
+
+| Situation | Disposition |
+|---|---|
+| Same logic and contract, with an existing suitable implementation reimplemented | P2, recommend reuse |
+| Independent implementations risk behavioral divergence or missed bug fixes | P1 |
+| Reimplementation violates an established architecture or convergence rule | P1 according to impact |
+| Same low-level operation or invariant, but different responsibilities, input contracts or tolerances | Do not report |
+
+Apply this check to bug-fix and feature reviews alike. Do not flag legitimate independent implementations merely because they share a primitive operation or enforce a similar low-level invariant.
 
 **Example checks**
 
 - For a parser or integration, trace the disputed input back to the producer. A hand-built archive proves how the consumer handles its contents. Before calling that behavior a regression, cite a supported producer that emits those contents, a real sample, or an explicit input contract. When an author links a follow-up issue, check its scope and evidence. Leave speculative format extensions there. A verified regression in a supported workflow stays blocking when the PR introduces it or claims to fix it. When the defect predates the PR and the author explains that it is separately tracked by a linked issue, deferred, or outside this PR's scope, that is an author scope-out reason under the follow-up rules: record the deferral and proceed to the verdict.
 - An editor fix cites a removed operator. Verify an active caller sets the controlled value to an empty string while the editor stays mounted. A predicate test can prove the value branch. Establish reachability separately, or ask for a supported reproduction before approving.
+- A boundary-condition fix adds its own truncation or validation loop (for example, cutting UTF-8 without splitting a character). Search the tree for an existing implementation of the same invariant, including shared helpers and stdlib-based approaches. Report only when the contracts overlap, citing both and recommending reuse; do not require reuse when input contracts or failure semantics genuinely differ.
 - A filter fix adds an HTTP parameter. Trace the user input through its state owner, dependent hooks, query key, and outgoing request. Two calls to a hook with local state can hold different values. If the parameter's source stays empty, the patch fails its stated goal. Check other consumers of the filter hook before proposing where to share the input.
 
 **Product-aware code review (feature only)**
@@ -273,9 +293,9 @@ Assess how the design delivers the stated benefit. Keep this assessment separate
 
 **Findings and verdict**
 
-This contract overrides OCR reporting thresholds. Policy P1s above apply to both tracks without additional harm or severity tests. Apply the track criteria below to other findings. Verify those against base and head, cite the affected path and explain the impact. A pre-existing defect can block when the PR claims to fix it and leaves it reproducible. Omit unrelated defects and style or formatting advice.
+This contract overrides OCR reporting thresholds. Policy P1s above apply to both tracks without additional harm or severity tests. Apply the track criteria below to other findings. Verify those against base and head, cite the affected path and explain the impact. A pre-existing defect can block when the PR claims to fix it and leaves it reproducible. Omit unrelated defects and style or formatting advice. Semantic duplication findings use the levels in `Semantic duplication and existing implementation reuse` on both tracks; a P2 is reported as a non-blocking design finding.
 
-- **Bug-fix.** Alongside policy blockers, report only P0/P1 code correctness findings. P0 covers data loss, security holes or broken core behavior. For code defects, P1 requires a major correctness or contract violation with a user-visible effect. Apply the same threshold to refactors. Keep optional design and product suggestions out of this review.
+- **Bug-fix.** Alongside policy blockers, report only P0/P1 code correctness findings. P0 covers data loss, security holes or broken core behavior. For code defects, P1 requires a major correctness or contract violation with a user-visible effect. Apply the same threshold to refactors. Keep other optional design and product suggestions out of this review.
 - **Feature.** Use the following levels. For every non-policy blocker, show how the implementation causes the harm or conflicts with a documented constraint and what would resolve it.
 
 | Level | Feature review criterion | Disposition |
