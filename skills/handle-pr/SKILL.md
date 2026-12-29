@@ -1,6 +1,6 @@
 ---
 name: handle-pr
-description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, list PRs ready to merge, clean up stale PRs, or handle open PRs whose CI is failing."
+description: "Run one round of upstream GitHub PR handling. Screen candidates, dispatch detached reviewers, sweep reviewer sessions and report merge reminders. Reviewers check scope and correctness for bug fixes and refactors, and assess features against user scenarios, technical design and product trade-offs. Use when asked to review assigned PRs, find PRs that need review, list PRs ready to merge, or handle blocking PRs (changes requested for 7 days or failing CI for 3 days)."
 ---
 
 # Handle PR
@@ -11,11 +11,11 @@ Pick the mode from the user's request before running anything:
 
 - **Review round (`§§1–4`)** — review assigned PRs, find PRs that need review, or reply to author changes. Run §§1–4 in order, once each for a review round.
 - **Merge-ready list only (`§4`)** — "list PRs ready to merge" / "merge reminders". Run only §4 and report its reminders; do not dispatch reviewers or modify PRs.
-- **Stale/CI maintenance (`Tidy stale PRs and failing CI`)** — "清理过时PRs", "处理过期PRs", or "handle open PRs whose CI is failing". Run the standalone section below instead of §§1–4; a request only about failing CI skips its stale-PR tidy step.
+- **Blocking PR maintenance (`Handle blocking PRs`)** — "处理阻塞PRs", "blocking PRs", or "handle open PRs whose CI is failing". Run the standalone section below instead of §§1–4; a request only about failing CI skips its blocking-PR tidy step.
 
 Reviewers publish independently. After dispatch, take one local snapshot and run Phase 2 immediately. Never wait for a review to finish, poll for its summary, or combine the two screens.
 
-The orchestrator handles screening, session ownership, cleanup and reporting. During a review round, never merge, rebase or force-push a PR; only the explicit stale-PR maintenance step below runs GitHub's Update with rebase. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for abnormal attempts and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
+The orchestrator handles screening, session ownership, cleanup and reporting. During a review round, never merge, rebase or force-push a PR; only the explicit blocking-PR maintenance step below runs GitHub's Update with rebase. The reviewer owns static verification, publication, approval and, except for `infiniflow-ai/ragflow_enterprise`, the `ci` label. On `infiniflow-ai/ragflow_enterprise` the author applies `ci` or `merge_oss_ci` themselves; reviewers must not add labels there. Only a detached reviewer may close a PR under the review-count rule. Keep findings in the GitHub review. The orchestrator uses local status files for abnormal attempts and never posts on behalf of a live reviewer. Keep builds, tests, lint, benchmarks and services out of this workflow.
 
 ## Prerequisites
 
@@ -27,9 +27,9 @@ python3 "$skill_dir/scripts/preflight_check.py"
 
 Fix every `MISSING` item before dispatching; do not start a review round with a missing dependency.
 
-## Tidy stale PRs and failing CI
+## Handle blocking PRs
 
-When the user asks to clean up stale PRs, such as `清理过时PRs` or `处理过期PRs`, or to handle open PRs whose CI is currently failing, read `references/ci-maintenance.md` and follow its standalone steps instead of §§1–4.
+When the user asks to handle blocking PRs, such as `处理阻塞PRs` or `blocking PRs`, or to handle open PRs whose CI is currently failing, read `references/blocking-prs.md` and follow its standalone steps instead of §§1–4.
 
 ## 1. Screen Phase 1
 

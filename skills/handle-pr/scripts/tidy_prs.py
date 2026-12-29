@@ -5,7 +5,7 @@ Closes conflicted PRs whose author has had no comment or commit for 14 days,
 closes PRs continuously in CHANGES_REQUESTED for 7 days when the author has
 neither commented nor committed since the latest CHANGES_REQUESTED review,
 reports PRs whose current head has failing checks and no author activity since
-the CI failure for 7 days as candidates for agent review (the agent decides
+the CI failure for 3 days as candidates for agent review (the agent decides
 whether the failure is related to the PR and closes when the author has not
 fixed it), and runs GitHub's "Update with rebase" on remaining
 open PRs whose latest commit is at least 14 days old.
@@ -54,6 +54,7 @@ CHANGES_REASON = (
 NOW = dt.datetime.now(dt.timezone.utc)
 CUTOFF_14D = NOW - dt.timedelta(days=14)
 CUTOFF_7D = NOW - dt.timedelta(days=7)
+CUTOFF_3D = NOW - dt.timedelta(days=3)
 APPLY_INTERVAL = dt.timedelta(hours=24)
 
 TRANSIENT_MARKERS = (
@@ -647,7 +648,7 @@ def main() -> int:
             log(f"  warning: #{number} has failing CI but no completion time")
             continue
         start = max(failure_times)
-        if start > CUTOFF_7D:
+        if start > CUTOFF_3D:
             continue
         detail = details[number]
         if author_activity_since(pr, detail, start):
@@ -655,7 +656,7 @@ def main() -> int:
         ci_failed_candidates.append((pr, entry, start))
     log(
         f"\n[rule 3 candidates] failing CI with author inactive since the failure "
-        f">=7d (agent review, not auto-closed): {len(ci_failed_candidates)}"
+        f">=3d (agent review, not auto-closed): {len(ci_failed_candidates)}"
     )
     for pr, entry, start in ci_failed_candidates:
         failed = ",".join(check.get("name", "") for check in entry.get("failed_checks", []))
