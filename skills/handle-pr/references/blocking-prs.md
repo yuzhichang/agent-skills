@@ -1,7 +1,8 @@
 # Handle blocking PRs
 
-A blocking PR is an open PR that cannot proceed until the author acts. There are two classes:
+A blocking PR is an open PR that cannot proceed until the author acts. There are three classes:
 
+- **Conflicting for 7 days** — the PR is in conflict with its base and the author has neither commented nor committed for 7 days.
 - **`CHANGES_REQUESTED` for 7 days** — the PR remains in `CHANGES_REQUESTED` and the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review.
 - **CI failure for 3 days** — the current head has a failed check and the author has neither commented nor committed since the failure.
 
@@ -13,7 +14,7 @@ When the user asks to handle blocking PRs, such as `处理阻塞PRs` or `blockin
 python3 "$skill_dir/scripts/tidy_prs.py" --repo "$repo" --apply
 ```
 
-The script closes PRs that are in conflict with no author comment or commit for 14 days and blocking PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs whose current head has failing CI checks and no author activity since the CI failure for 3 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old. Skip this whole step when the request is only about failing CI, so unrelated PRs are not closed or rebased.
+The script closes PRs that are in conflict with no author comment or commit for 7 days and blocking PRs in `CHANGES_REQUESTED` for 7 days when the author has neither commented nor committed since the latest `CHANGES_REQUESTED` review, reports PRs whose current head has failing CI checks and no author activity since the CI failure for 3 days as `ci_failed_candidates` for agent review (the agent checks whether the failure is related to the PR and closes the PR when the author has not fixed it in time; the script does not close these itself), then runs GitHub's "Update with rebase" on remaining open PRs whose latest commit is at least 14 days old. Skip this whole step when the request is only about failing CI, so unrelated PRs are not closed or rebased.
 
 2. Screen open PRs with currently failing CI:
 

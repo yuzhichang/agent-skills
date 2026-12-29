@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tidy open pull requests in a GitHub repository.
 
-Closes conflicted PRs whose author has had no comment or commit for 14 days,
+Closes conflicted PRs whose author has had no comment or commit for 7 days,
 closes PRs continuously in CHANGES_REQUESTED for 7 days when the author has
 neither commented nor committed since the latest CHANGES_REQUESTED review,
 reports PRs whose current head has failing checks and no author activity since
@@ -581,7 +581,7 @@ def main() -> int:
 
     # --- Rule 1: conflicted PRs with no author activity for >= 2 weeks -----
     # GitHub only exposes current mergeability, not when the conflict began.
-    # The PR author's last comment or commit older than 14 days is used as the
+    # The PR author's last comment or commit older than 7 days is used as the
     # activity lower bound, ignoring maintainer edits such as close/reopen.
     cr_prs = [p for p in prs if p["reviewDecision"] == "CHANGES_REQUESTED"]
     conflict_prs = [p for p in prs if p["mergeable"] == "CONFLICTING"]
@@ -594,9 +594,9 @@ def main() -> int:
     conflicted = [
         p
         for p in conflict_prs
-        if not author_activity_since(p, details[p["number"]], CUTOFF_14D)
+        if not author_activity_since(p, details[p["number"]], CUTOFF_7D)
     ]
-    log(f"\n[rule 1] conflicted PRs with author inactive >=14d: {len(conflicted)}")
+    log(f"\n[rule 1] conflicted PRs with author inactive >=7d: {len(conflicted)}")
     for pr in conflicted:
         log(
             f"  #{pr['number']} author={((pr.get('author') or {}).get('login'))} "
