@@ -44,7 +44,7 @@ The script owns eligibility. It combines `review-requested` and `reviewed-by` ca
 Entries selected for review are deferred into `deferred` (not `prs`) while the cooldown applies: my last published review or comment on the PR is less than 1 hour old and the PR author has not explicitly `@mentioned` me after that comment. An author `@mention` after my last comment lifts the cooldown immediately. List every `deferred` entry under **Deferred** in the final response.
 
 - `never-reviewed` normally starts at the merge base. `changeset_from=base` records the fallback to the PR base SHA.
-- `head-moved-since-my-review` starts at the previous reviewed SHA. `author-replied-since-my-review` takes precedence when both triggers apply. An unchanged head can have `changeset_from=none` with an empty `sha..sha` range and still require a response.
+- `head-moved-since-my-review` starts at the previous reviewed SHA. `author-replied-since-my-review` takes precedence when both triggers apply. A head move caused only by GitHub's Update branch (merge or rebase of the base branch) with no net change to the PR's diff is not a trigger. An unchanged head can have `changeset_from=none` with an empty `sha..sha` range and still require a response.
 - `stacked-on-pr` comes from a declaration in the body. Pass on the supplied `verdict` and `verdict_reason`. The reviewer handles it before examining code.
 
 ### Contributor scores and review timing

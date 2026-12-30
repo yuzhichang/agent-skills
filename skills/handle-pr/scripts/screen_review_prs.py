@@ -14,7 +14,8 @@ Selection algorithm (computed, not judged):
         returned verbatim; whether the author's reply settles my finding is left
         to the LLM, not decided here.
       - or the PR head moved past the commit I last reviewed (`changeset` then
-        starts at that SHA).
+        starts at that SHA), unless the move is only GitHub's Update branch
+        with merge or rebase of the base branch (no new author commits).
   An emitted candidate is deferred (returned under `deferred`, not `prs`) when
   my last published review or comment on the PR is less than 1 hour old, unless
   the PR author explicitly @mentions me after that comment.
@@ -46,6 +47,7 @@ from screen_common import (
     author_replies_since,
     changeset,
     gate_reason,
+    head_moved_by_branch_update,
     last_published_comment,
     prepare_candidate,
     run_screen_cli,
@@ -217,8 +219,14 @@ def phase1_entry(
         })
 
     # The head moved past the commit I reviewed: the author pushed something
-    # new, so the delta needs a fresh review even if nobody spoke.
+    # new, so the delta needs a fresh review even if nobody spoke. GitHub's
+    # Update branch button (merge or rebase of the base branch) moves the head
+    # without author work, so it does not trigger a review.
     if (last_sha or "") != entry["head_sha"]:
+        if head_moved_by_branch_update(
+            repo, pr.get("number"), entry["base_ref"], last_sha or "", entry["head_sha"]
+        ):
+            return None, "head moved only by Update branch"
         return emit({
             **entry,
             "reason": "head-moved-since-my-review",

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 DEFAULT_JOBS = int(os.environ.get("JOBS", "8"))
 
@@ -447,15 +448,127 @@ def _mention_event(kind: str, author: str, at: str | None, url: str | None, body
     }
 
 
+GITHUB_COMMITTER_EMAIL = "noreply@github.com"
+GITHUB_MERGE_UPDATE = re.compile(r"(?m)^Merge branch '[^']+' into ")
+
+
+def pr_commits(repo: str, number: int) -> list[dict]:
+    commits = api(f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True)
+    return [c for c in commits or [] if isinstance(c, dict)]
+
+
+def commit_authored_at(commit: dict) -> str:
+    """Original author timestamp. GitHub's Update with rebase preserves it while
+    rewriting the committer and committer date, so it is the only field that
+    tracks author work."""
+    data = commit.get("commit") or {}
+    return ((data.get("author") or {}).get("date")) or ""
+
+
+def is_github_merge_update(commit: dict) -> bool:
+    """A merge commit GitHub created for the "Update branch" button."""
+    data = commit.get("commit") or {}
+    if len(commit.get("parents") or []) < 2:
+        return False
+    committer = data.get("committer") or {}
+    login = ((commit.get("committer") or {}).get("login")) or ""
+    by_github = login == "web-flow" or (
+        committer.get("name") == "GitHub"
+        and committer.get("email") == GITHUB_COMMITTER_EMAIL
+    )
+    return by_github and bool(GITHUB_MERGE_UPDATE.search(data.get("message") or ""))
+
+
+def _api_optional(path: str):
+    try:
+        proc = subprocess.run(
+            ["gh", "api", path], capture_output=True, text=True, timeout=60
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _pr_changes_signature(repo: str, base_ref: str, head_sha: str):
+    """The PR's net change against the base branch, as comparable file patches.
+
+    Both sides are computed from their own merge base with `base_ref`, so
+    commits that only landed on the base branch drop out. Returns None when
+    the comparison cannot be established reliably."""
+    if not base_ref or not head_sha:
+        return None
+    data = _api_optional(
+        f"repos/{repo}/compare/{quote(base_ref, safe='')}...{head_sha}"
+    )
+    if not isinstance(data, dict):
+        return None
+    files = data.get("files")
+    if not isinstance(files, list):
+        return None
+    if (data.get("total_files") or len(files)) > len(files):
+        return None
+    def changed_lines(patch: str) -> tuple[str, ...]:
+        return tuple(
+            line for line in patch.splitlines()
+            if line.startswith(("+", "-"))
+            and not line.startswith(("+++", "---"))
+        )
+
+    return tuple(sorted(
+        (
+            f.get("filename") or "",
+            f.get("status") or "",
+            changed_lines(f.get("patch") or ""),
+        )
+        for f in files if isinstance(f, dict)
+    ))
+
+
+def head_moved_by_branch_update(
+    repo: str, number: int, base_ref: str, last_reviewed_sha: str, head_sha: str
+) -> bool:
+    """Whether the head moved without new author work, because the author ran
+    GitHub's Update branch (merge or rebase of the base branch).
+
+    - Update with merge keeps the reviewed commit in the history and appends
+      only GitHub-generated merge commits.
+    - Update with rebase rewrites the commits (preserving authored dates); the
+      PR's net change against the base branch stays identical, while any new
+      author commit changes it. Compare the net change on both heads.
+    """
+    if not head_sha or not last_reviewed_sha:
+        return False
+    commits = pr_commits(repo, number)
+    shas = [c.get("sha") for c in commits]
+    if head_sha not in shas:
+        return False
+    if last_reviewed_sha in shas:
+        start = shas.index(last_reviewed_sha) + 1
+        tail = commits[start:shas.index(head_sha) + 1]
+        if tail and all(is_github_merge_update(c) for c in tail):
+            return True
+    old_sig = _pr_changes_signature(repo, base_ref, last_reviewed_sha)
+    new_sig = _pr_changes_signature(repo, base_ref, head_sha)
+    return old_sig is not None and old_sig == new_sig
+
+
 def author_last_action(
     repo: str, number: int, author: str, reviews: list[dict]
 ) -> str | None:
     """Latest timestamp of an action by the PR author on this PR.
 
     Actions include the author's reviews, issue comments, inline review
-    comments, and commits. Used by the orchestrator to defer reviews of
-    negative-score contributors until 12 hours after their last action. Returns
-    None when no timestamp is available.
+    comments, and authored commits. Commits count by their authored date:
+    GitHub's Update with rebase/merge rewrites committer and committer date
+    (or adds a merge commit) on the author's behalf, which is not author work.
+    Used by the orchestrator to defer reviews of negative-score contributors
+    until 12 hours after their last action. Returns None when no timestamp is
+    available.
     """
     latest = ""
     for review in reviews:
@@ -473,24 +586,17 @@ def author_last_action(
             at = comment.get("created_at") or ""
             if at > latest:
                 latest = at
-    commits = api(
-        f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True
-    )
-    if isinstance(commits, list):
-        for commit in commits:
-            if not isinstance(commit, dict):
-                continue
-            login = ((commit.get("author") or {}).get("login")) or ""
-            if login and login != author:
-                continue
-            data = commit.get("commit") or {}
-            at = (
-                ((data.get("committer") or {}).get("date"))
-                or ((data.get("author") or {}).get("date"))
-                or ""
-            )
-            if at > latest:
-                latest = at
+    for commit in pr_commits(repo, number):
+        login = ((commit.get("author") or {}).get("login")) or ""
+        if login and login != author:
+            continue
+        if is_github_merge_update(commit):
+            continue
+        at = commit_authored_at(commit) or (
+            ((commit.get("commit") or {}).get("committer") or {}).get("date")
+        ) or ""
+        if at > latest:
+            latest = at
     return latest or None
 
 

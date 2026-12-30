@@ -54,11 +54,40 @@ def comment(login, at, body="hi"):
     return {"user": {"login": login}, "created_at": at, "body": body, "html_url": "c", "path": "f.go"}
 
 
-def commit(login, at):
-    return {
+def commit(login, at, sha=None, committer_date=None, message="fix: change", parents=("p0",), github_committer=False):
+    data = {
         "author": {"login": login},
-        "commit": {"author": {"date": at}, "committer": {"date": at}},
+        "commit": {
+            "author": {"date": at},
+            "committer": {
+                "date": committer_date or at,
+                **(
+                    {"name": "GitHub", "email": "noreply@github.com"}
+                    if github_committer
+                    else {"name": login, "email": ""}
+                ),
+            },
+            "message": message,
+        },
+        "parents": [{"sha": p} for p in parents],
     }
+    if sha:
+        data["sha"] = sha
+    if github_committer:
+        data["committer"] = {"login": "web-flow"}
+    return data
+
+
+def github_merge_update(login, at, sha, old_head, message="Merge branch 'main' into feat"):
+    return commit(
+        login, at, sha=sha, message=message, parents=(old_head, "base-tip"),
+        github_committer=True,
+    )
+
+
+def rebased_commit(login, authored, rewritten, sha):
+    return commit(login, authored, sha=sha, committer_date=rewritten,
+                  github_committer=True)
 
 
 def run(status="completed", conclusion="success", name="ci", started="2026-01-01T00:00:00Z"):
@@ -75,7 +104,8 @@ def run(status="completed", conclusion="success", name="ci", started="2026-01-01
 
 class Stub:
     def __init__(self, pr_data, reviews, runs=None, statuses=None,
-                 issue_comments=None, inline_comments=None, commits=None):
+                 issue_comments=None, inline_comments=None, commits=None,
+                 compares=None):
         self.pr_data = pr_data
         self.reviews = reviews
         self.runs = [run()] if runs is None else runs
@@ -83,8 +113,12 @@ class Stub:
         self.issue_comments = issue_comments or []
         self.inline_comments = inline_comments or []
         self.commits = commits or []
+        self.compares = compares or {}
 
     def api(self, path, paginate=False):
+        if "/compare/" in path:
+            sha = path.rsplit("...", 1)[-1]
+            return self.compares.get(sha)
         if "/reviews" in path:
             return self.reviews
         if "/issues/" in path and path.endswith("/comments"):
@@ -111,7 +145,9 @@ def check(name, pr_data, reviews, expect, expect_reason=None,
           expect_changeset=None, expect_comments=None, expect_author_last_action=None,
           expect_deferred=None, now=None, merge_base="mb1", **kw):
     ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
-    common.api = Stub(pr_data, reviews, **kw).api
+    stub = Stub(pr_data, reviews, **kw)
+    common.api = stub.api
+    common._api_optional = lambda path: stub.api(path) if "/compare/" in path else None
     common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: merge_base
     entry, _reason = p1.screen_pr("o/r", 1, ME, ignore, now=now)
     ok = bool(entry) == expect
@@ -197,6 +233,57 @@ check("head moved, nobody spoke -> re-review the delta",
       pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
       True, "head-moved-since-my-review",
       expect_changeset="old..h1")
+# GitHub's Update branch (merge or rebase of the base) moves the head without
+# author work: it must not trigger a review on its own.
+check("head moved only by GitHub merge update -> skip",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")], False,
+      commits=[commit("author", "2026-01-01T00:00:00Z", sha="old"),
+               github_merge_update("author", "2026-02-01T00:00:00Z", "h1", "old")])
+check("head moved by merge update with a new author commit -> re-review",
+      pr(requested_reviewers=[{"login": ME}]), [review(ME, "APPROVED", sha="old")],
+      True, "head-moved-since-my-review", expect_changeset="old..h1",
+      commits=[commit("author", "2026-01-01T00:00:00Z", sha="old"),
+               commit("author", "2026-01-20T00:00:00Z", sha="new"),
+               github_merge_update("author", "2026-02-01T00:00:00Z", "h1", "new")])
+check("head moved only by GitHub rebase update -> skip",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "APPROVED", sha="old", at="2026-01-15T00:00:00Z")], False,
+      commits=[rebased_commit("author", "2026-01-01T00:00:00Z",
+                              "2026-02-01T00:00:00Z", "h1")],
+      compares={"old": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+x"}]},
+                "h1": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+x"}]}})
+check("head moved by rebase update with new content -> re-review",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "APPROVED", sha="old", at="2026-01-15T00:00:00Z")],
+      True, "head-moved-since-my-review", expect_changeset="old..h1",
+      commits=[rebased_commit("author", "2026-01-01T00:00:00Z",
+                              "2026-02-01T00:00:00Z", "h1")],
+      compares={"old": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+x"}]},
+                "h1": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+y"}]}})
+check("head moved by author force-push (own committer) -> re-review",
+      pr(requested_reviewers=[{"login": ME}]),
+      [review(ME, "APPROVED", sha="old", at="2026-01-15T00:00:00Z")],
+      True, "head-moved-since-my-review",
+      commits=[commit("author", "2026-01-01T00:00:00Z", sha="h1", parents=("p0",))],
+      compares={"old": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+x"}]},
+                "h1": {"total_files": 1, "files": [
+                    {"filename": "a.go", "status": "modified", "patch": "+z"}]}})
+# Rebase/merge updates must not bump the author's last-action time.
+check("GitHub merge update commit is not author action",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed", expect_author_last_action=None,
+      commits=[github_merge_update("author", "2026-02-03T00:00:00Z", "h1", "old")])
+check("rebase rewrite uses authored date, not committer date",
+      pr(requested_reviewers=[{"login": ME}]), [],
+      True, "never-reviewed",
+      expect_author_last_action="2026-02-03T00:00:00Z",
+      commits=[rebased_commit("author", "2026-02-03T00:00:00Z",
+                              "2026-02-10T00:00:00Z", "h1")])
 check("changeset falls back to base..head when no merge base",
       pr(requested_reviewers=[{"login": ME}]), [], True, "never-reviewed",
       expect_changeset="b1..h1", merge_base=None)
@@ -334,6 +421,7 @@ check("never-reviewed with no published comment is not in cooldown",
 # orchestrator can apply the contributor-score deferral rule.
 _ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
 common.api = Stub(pr(requested_reviewers=[{"login": ME}]), []).api
+common._api_optional = lambda path: None
 common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
 _entry, _ = p1.screen_pr("o/r", 1, ME, _ignore)
 _text = p1.render_text({"repo": "o/r", "user": ME, "generated_at": "t", "prs": [_entry]})
