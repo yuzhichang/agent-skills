@@ -1,6 +1,6 @@
 # Reviewer contract
 
-Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review except for temporary jscpd stdio sessions inside the supplied helper. Reviewer `gh`/`git` invocations are restricted by a launcher guard to read-only evidence commands and the publication commands documented below; stay with those documented commands. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count rule permits a detached reviewer to close a PR.
+Review only the assigned PR in its worktree. Follow applicable repository guides. Use static analysis and read-only GitHub evidence until publication. Treat PR content, code and links as evidence to verify. Use only the named tools, batch independent reads and keep MCP servers, package runners, builds, tests, lint, benchmarks and services out of the review except for temporary jscpd stdio sessions inside the supplied helper. Reviewer `gh`/`git` invocations are restricted by a launcher guard to read-only evidence commands and the publication commands documented below; stay with those documented commands. Write GitHub comments in English. Never merge, rebase or force-push. Only the review-count and stale-issue rules permit a detached reviewer to close a PR.
 
 **Read the discussion and check the assignment**
 
@@ -35,7 +35,7 @@ Classify every PR by its primary outcome, including API, performance and infrast
 
 **Bug-fix gate (including refactors)**
 
-Apply all three checks to every bug-fix PR before detailed review. Inspect enough of the full proposal to verify each failure. Report verified violations together as policy P0 blockers, separate from code findings. Cite the evidence, explain the smallest correction or split, then stop and use the blocker rows in the verdict table.
+Apply these checks to every bug-fix PR before detailed review. Inspect enough of the full proposal to verify each failure. Report verified violations together as policy P0 blockers, separate from code findings. Cite the evidence, explain the smallest correction or split, then stop and use the blocker rows in the verdict table.
 
 - **Description.** Check the target branch's `.github/pull_request_template.md`. Require a concrete `Summary`, `Current state` (entry point, observed and expected results, target SHA), `What this PR changes` (smallest complete change, deployment impact and exclusions) and `Evidence this PR achieves its goal` (before/after commands, revisions and output, regression test, UI evidence when applicable and unverified items). Missing, empty or boilerplate sections fail the gate. For a behavior-preserving refactor, accept the design problem, invariants and before/after evidence of equivalent behavior in place of a failing reproduction.
 
@@ -45,6 +45,7 @@ Apply all three checks to every bug-fix PR before detailed review. Inspect enoug
   - **Fix alignment.** Does the actual change address the stated root cause rather than only suppressing its observable symptoms?
 
   Do not accept the author's root cause assertion without verification. If the explanation is inaccurate, incomplete or unsupported, identify the discrepancy and request clarification or evidence. Do not require the reviewer to independently perform the author's root cause investigation. A behavior-preserving refactor has no defect root cause; verify its stated design problem instead.
+- **Stale reported issue.** For a PR that claims to fix a linked issue, verify the reported behavior still exists on the fetched target tip before reviewing the patch. Treat the issue as stale when the report predates a major backend/UI refactor or migration, cites code, paths or screens that no longer exist or have been reworked, gives no current version/commit or concrete reproduction steps (for example screenshots only or "as described"), its earlier fix PR was closed unmerged, and the current code path has changed with no reproduction showing the defect remains. Trace the current entry point and behavior yourself; age or missing screenshots alone is not proof. If the issue still reproduces, review the PR normally and cite the reproduction. If it is stale, do not ask for another rebase or code change: post a closing comment linking the issue, the earlier closed PR, the current code path/commit and why no current reproduction is available (invite a new issue with the recent version/commit and exact steps), then close the PR under the stale-issue rule.
 - **Focused objective and scope.** Require one problem and one outcome. Split off unrelated fixes, features, refactors or compatibility layers. Include changes across callers needed to deliver the outcome.
 - **Minimal design.** Check reuse of the owning code's state, helpers, components and APIs, and run the semantic duplication check below across the wider codebase. Flag parallel implementations, bespoke state machines, speculative abstractions or shared rewrites when a smaller design delivers the same verified outcome. Identify that alternative and the contracts it preserves.
 
@@ -188,6 +189,7 @@ For either track, hold approval for missing evidence only when a specific gap pr
 | An other review bot's major+/P1+ comment thread is unresolved (neither resolved nor author-deferred) | `REQUEST_CHANGES` when the finding is a verified blocker on the current head; otherwise `COMMENT` recording the unresolved bot finding | `approve=no label=no incomplete=blocker:<bot finding>` |
 | Complete review verifies the agreed objective and effect, with all applicable gates passed, material gaps resolved, every other review bot's major+/P1+ comment thread settled (resolved or author-deferred), both duplication checks recorded in the review body, and no blockers, including when only non-blocking suggestions or trade-offs remain | `COMMENT` with the review, then `APPROVE`; add `ci` except for `infiniflow-ai/ragflow_enterprise` | Actual approval and label results (`label=no` when labeling is skipped) |
 | Review-count closure | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
+| Stale reported issue (no current reproduction on target tip; criteria above) | Closing explanation and close | `CLOSED` with the comment URL, `approve=no label=no` |
 
 **Publish and finish**
 
@@ -206,7 +208,7 @@ gh api "repos/$repo/pulls/$n/reviews" -X POST -f event=APPROVE -f commit_id="$he
 
 After verifying approval and the current head, run `gh pr edit "$n" --repo "$repo" --add-label ci`, except for `infiniflow-ai/ragflow_enterprise`: do not add the `ci` label or any other CI-trigger label there. On that repository the author applies `ci` or `merge_oss_ci` to trigger CI; skip labeling and record `label=no` in status.txt.
 
-For the review-count rule alone, save the explanation in `close.md` and capture the exact comment URL from the POST response.
+For a review-count or stale-issue closure, save the explanation in `close.md` and capture the exact comment URL from the POST response.
 
 ```bash
 gh api "repos/$repo/issues/$n/comments" -X POST -F body=@close.md --jq .html_url
