@@ -41,7 +41,7 @@ def cross_node(number, typename="PullRequest", repo="o/r", body="Refs #1", actor
 def test_link_union_and_dedup():
     result = links.parse_issue_link(
         1,
-        [pr_node(10, state="MERGED", merged=True), pr_node(11)],
+        [pr_node(10, state="MERGED", merged=True, body="Fixes #1"), pr_node(11)],
         [cross_node(10, body="Fixes #1"), cross_node(12, actor="carol"), cross_node(13, typename="Issue")],
         "o/r",
     )
@@ -53,12 +53,14 @@ def test_link_union_and_dedup():
     assert ten["sources"] == ["closed_by", "cross_referenced"]
     assert ten["merged"] is True
     assert ten["state"] == "merged"
+    assert ten["closes_issue"] is True
     assert ten["cross_ref_events"] == [{
         "created_at": "2026-02-01T00:00:00Z", "actor": "bob",
     }]
     twelve = result["prs"][2]
     assert twelve["sources"] == ["cross_referenced"]
     assert twelve["author"] == "alice"
+    assert twelve["closes_issue"] is False
     assert len(result["cross_ref_events"]) == 2
 
 
@@ -68,6 +70,22 @@ def test_no_links():
     assert result["has_linked_pr"] is False
     assert result["has_same_repo_pr"] is False
     assert result["error"] is None
+
+
+def test_closes_issue_requires_closing_keyword():
+    result = links.parse_issue_link(
+        1,
+        [],
+        [
+            cross_node(10, body="Fixes #1"),
+            cross_node(11, body="Refs #1 only"),
+            cross_node(12, body="Closes o/r#1"),
+            cross_node(13, body="Fixes #10"),
+        ],
+        "o/r",
+    )
+    closes = {pr["number"]: pr["closes_issue"] for pr in result["prs"]}
+    assert closes == {10: True, 11: False, 12: True, 13: False}
 
 
 def test_cross_repo_flagged():

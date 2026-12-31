@@ -78,6 +78,13 @@ ISSUE_QUERY = """query($owner: String!, $name: String!, $number: Int!, $timeline
 }"""
 
 
+def closes_issue_re(issue_number: int) -> re.Pattern[str]:
+    return re.compile(
+        rf"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
+        rf"(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#{issue_number}\b"
+    )
+
+
 def normalize_pr(node: dict[str, Any], repo: str) -> dict[str, Any]:
     pr_repo = ((node.get("repository") or {}).get("nameWithOwner") or "")
     author = (node.get("author") or {}).get("login") or ""
@@ -150,6 +157,10 @@ def parse_issue_link(
                 existing["author"] = pr["author"]
 
     prs = [merged_prs[number] for number in sorted(merged_prs)]
+    closing = closes_issue_re(issue_number)
+    for pr in prs:
+        text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+        pr["closes_issue"] = bool(closing.search(text))
     return {
         "issue": issue_number,
         "prs": prs,
@@ -254,9 +265,10 @@ def render_text(report: dict[str, Any]) -> str:
         for pr in prs:
             state = "merged" if pr["merged"] else pr["state"]
             location = "" if pr["same_repo"] else f" ({pr['repository'] or 'unknown repo'})"
+            closing = " closes=yes" if pr.get("closes_issue") else " closes=no"
             labels.append(
                 f"#{pr['number']} {state} by {pr['author'] or '?'}"
-                f" sources={','.join(pr['sources'])}{location}"
+                f" sources={','.join(pr['sources'])}{closing}{location}"
             )
         lines.append(f"#{item['issue']} linked={len(prs)}: " + "; ".join(labels))
     if report.get("errors"):
