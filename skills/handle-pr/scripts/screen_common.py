@@ -158,7 +158,7 @@ def api(path: str, paginate: bool = False):
     return flat
 
 
-def _cached(cache: dict | None, key: str, loader):
+def _cached(cache: dict | None, key: tuple, loader):
     if cache is not None and key in cache:
         return cache[key]
     value = loader()
@@ -169,14 +169,14 @@ def _cached(cache: dict | None, key: str, loader):
 
 def fetch_issue_comments(repo: str, number: int, cache: dict | None = None) -> list[dict]:
     return _cached(
-        cache, "issue_comments",
+        cache, (repo, number, "issue_comments"),
         lambda: api(f"repos/{repo}/issues/{number}/comments?per_page=100", paginate=True) or [],
     )
 
 
 def fetch_review_comments(repo: str, number: int, cache: dict | None = None) -> list[dict]:
     return _cached(
-        cache, "review_comments",
+        cache, (repo, number, "review_comments"),
         lambda: api(f"repos/{repo}/pulls/{number}/comments?per_page=100", paginate=True) or [],
     )
 
@@ -499,7 +499,7 @@ def pr_commits(repo: str, number: int, cache: dict | None = None) -> list[dict]:
     def load():
         commits = api(f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True)
         return [c for c in commits or [] if isinstance(c, dict)]
-    return _cached(cache, "commits", load)
+    return _cached(cache, (repo, number, "commits"), load)
 
 
 def commit_authored_at(commit: dict) -> str:
