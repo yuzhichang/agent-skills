@@ -1,6 +1,6 @@
 ---
 name: handle-issue
-description: "Run one round of upstream GitHub issue handling. Scan and classify open issues, build confirmed close plans (old-version <1.0 issues, stale Feature Requests, unreproducible bugs), answer or request clarification on [Question] issues, fix grouped [Bug] issues in worktrees and open PRs, skip issues already linked to a PR, and reconcile issues referenced by PRs (close merged fixes, deduplicate competing PRs, take over PRs with no author activity for 7 days). Use when asked to triage or clean up open issues, close old-version or stale Feature Request issues, answer [Question] issues, handle [Bug] issues, or process issues linked to PRs."
+description: "Run one round of upstream GitHub issue handling. Scan and classify open issues, build confirmed close plans (old-version <1.0 issues, stale Feature Requests, stale-code bug reports whose cited files/symbols were removed or changed on main, unreproducible bugs), answer or request clarification on [Question] issues, fix grouped [Bug] issues in worktrees and open PRs, skip issues already linked to a PR, and reconcile issues referenced by PRs (close merged fixes, deduplicate competing PRs, take over PRs with no author activity for 7 days). Use when asked to triage or clean up open issues, close old-version or stale Feature Request issues, scan stale bug reports, answer [Question] issues, handle [Bug] issues, or process issues linked to PRs."
 ---
 
 # Handle Issue
@@ -11,6 +11,7 @@ Pick the mode from the user's request before running anything:
 
 - **Old-version cleanup** — close open issues whose reported RAGFlow version is below 1.0.
 - **Stale Feature Request cleanup** — close Feature Request issues with no activity for 6 months as `not planned`.
+- **Stale-code bug report scan** — find `[Bug]` reports whose cited files/symbols no longer exist or changed on current `main`, verify replacement behavior, and close verified stale reports.
 - **Question round** — answer `[Question]` issues from current `main`.
 - **Bug round** — filter, reproduce, group and fix `[Bug]` issues in worktrees and open PRs.
 - **Linked-PR reconciliation** — handle issues referenced by PRs: close merged fixes, deduplicate competing PRs, take over kept PRs whose author has been inactive for 7 days.
@@ -109,7 +110,37 @@ python3 "$skill_dir/scripts/plan_close.py" apply \
 3. Plan with `--reason "not planned"` and **no** `--comment-template` (silent close with reason `not planned`).
 4. Present the full list (numbers and titles) and wait for confirmation, then apply. Report closed/skipped/failed counts and the resulting open count.
 
-## 6. Question round
+## 6. Stale-code bug report scan
+
+Use when asked to find stale bug reports that are candidates for direct closing because their cited code was removed, moved or replaced after the report was filed.
+
+1. Fetch the target branch and scan `[Bug]` issues:
+
+```bash
+git fetch upstream main
+python3 "$skill_dir/scripts/scan_issues.py" --kind bug --format json > "$work/scan.json"
+python3 "$skill_dir/scripts/scan_stale_refs.py" --scan "$work/scan.json" --format json > "$work/stale.json"
+```
+
+`scan_stale_refs.py` resolves the target ref from `upstream/main` (falling back to `origin/main`; pass `--ref` / `--repo-root` to override) and does not call GitHub. It extracts cited repo paths, CLI flags, environment variables and identifier-like symbols from each issue, then checks them against that ref:
+
+- `paths[]`: `exists_on_main`, and for missing paths the latest deletion commit (`commit`, `date`, `subject`, `pr`, `pr_url`) plus `same_basename_paths` that still exist;
+- `symbols[]`: `found_on_main`, matching `files`, `match_count`; flags are also matched without leading dashes so Go/Python flag declarations are found;
+- `workspace_commit` / `image_version` from structured headings (reports often use a commit hash instead of a semver, so §4's version filter misses them);
+- `signals` (`missing_path`, `deleted_path`, `missing_symbol`) and `candidate` (any cited path or symbol missing).
+
+Use `--only-candidates` to keep only flagged issues; `--format text` prints a compact evidence summary. A failed script or ref lookup is an error, never evidence that the report is stale.
+
+2. Review the raw evidence; do not close from the script alone. For each candidate, trace the reported behavior on current `main`:
+   - Locate the replacement with `git grep -n` / `git log -S` using the extracted flags, env vars and symbols; inspect current implementation, tests and any later commit that tightened the behavior.
+   - **Keep open** when a cited path only moved/renamed, the same logic still exists, or the reported defect still reproduces on current `main` or its replacement.
+   - **Close as stale** only when the cited code is gone and the replacement/current code no longer exhibits the reported defect (removed feature, fixed behavior or redesigned contract). Cite the deletion commit/PR/date, current behavior with `file:line`, and later fix commits in the close comment.
+   - **Needs input** when the fix is partial, or the report involves a side branch whose support is a maintainer policy decision; keep open or report the question instead of guessing.
+3. Check any branch named in the report before deciding: query its head and last commit (`gh api repos/<repo>/branches/<branch>` or `git ls-remote`). A stale snapshot branch (old last commit, not maintained) does not keep a main-branch defect alive, but record the caveat and let the core team decide support; if the branch is actively maintained and still has the defect, do not close.
+4. Report candidates in a table with issue number/title/date, reported version or commit, cited paths/symbols, existence/deletion commit/PR/date, replacement behavior, branch notes, linked PRs and verdict (`close-stale`, `keep-open`, `needs-core-team`, `ask-reporter`).
+5. For verified `close-stale` issues, prepare a per-issue comment map (`$work/stale-comments.json`) and plan with explicit `--issues` and `--comments-json`, reason `completed` (or the policy reason the user specifies), then follow §3's confirmation gate and apply. Example: a report citing `api/ragflow_server.py` and `api/db/init_data.py` filed before the Python-to-Go removal shows both paths deleted by `(#20306)`; verify that the Go replacement no longer falls back to a public default password, note any stale `main_backup` branch, then close with the evidence.
+
+## 7. Question round
 
 1. Scan with `--kind question` and read each issue body.
 2. Answer from the **current `main`** implementation, configuration and docs — never from an older release, removed legacy code, or memory. Cite concrete files/config/behavior when useful.
@@ -120,20 +151,22 @@ python3 "$skill_dir/scripts/plan_close.py" apply \
 5. If the user's request explicitly authorizes direct closing when the answer covers the question ("直接关闭"), apply the plan after presenting the outcome; otherwise present the close list and wait for confirmation first.
 6. Apply with `plan_close.py apply`; report which issues were answered and closed, and which remain open awaiting clarification.
 
-## 7. Bug round
+## 8. Bug round
 
 Run these steps in order, once each:
 
 1. **Old-version filter.** Scan `--kind bug`; select under-1.0 evidence using §4's rules. Present and close those issues via §4's confirmation gate.
 2. **Insufficient information.** For each remaining bug, if the report lacks what is needed to start reproduction (repro steps or failing call, version/commit, logs/stack trace, relevant config), comment requesting those specific missing details and keep it open. Do not guess a fix or close it as unreproducible.
-3. **Linked PR skip.** Resolve linked PRs for the remaining issues (§2) and skip any with `has_linked_pr=true`. If a linked PR is already merged and explicitly fixes the issue, route to §8 to close it. If you opened a duplicate PR, comment referencing the existing linked PR(s) and close your PR.
-4. **Reproduce on current `main`.** Create a worktree from the latest `upstream/main` (`git fetch upstream main`; `git worktree add "$work/repro-<n>" upstream/main`), read the issue and trace the owning code path on current `main`. Run a focused test or minimal reproduction and record commands and output.
-   - **Cannot reproduce because current code no longer exhibits the bug** (code path removed/changed/fixed): comment explaining what was checked/observed and close with `reason=completed` via a per-issue comment plan.
+3. **Linked PR skip.** Resolve linked PRs for the remaining issues (§2) and skip any with `has_linked_pr=true`. If a linked PR is already merged and explicitly fixes the issue, route to §9 to close it. If you opened a duplicate PR, comment referencing the existing linked PR(s) and close your PR.
+4. **Reproduce on current `main` and verify the report's root cause.** Create a worktree from the latest `upstream/main` (`git fetch upstream main`; `git worktree add "$work/repro-<n>" upstream/main`), read the issue and trace the owning code path on current `main`, including middleware, request/response wrappers and configuration that own the affected state. Do not accept the report's causal claim at face value, and do not reject it because a library or the standard library appears to handle the case: application middleware can defeat library behavior (for example, replacing `c.Request` with a `WithContext` copy hides `MultipartForm` from `net/http`'s request-end cleanup). Run a focused test or minimal probe that mirrors the real chain (normal path vs wrapped path) and record commands and output.
+   - If the reported premise is inaccurate but the defect still reproduces through another mechanism, treat it as real and document the corrected root cause in the fix and PR description/commit message.
+   - **Cannot reproduce because current code no longer exhibits the bug** (code path removed/changed/fixed, or the claimed behavior does not occur on the real request path): comment explaining what was checked/observed and close with `reason=completed` via a per-issue comment plan.
    - **Cannot run the reproduction because of missing environment/information** (credentials, external service, private data): request the missing detail and keep open — do not claim the bug is gone.
+   - Search every entry point and sibling handler for the same pattern (for example all `ParseMultipartForm` / `FormFile` call sites) so the fix covers the full affected surface.
 5. **Group and rank reproduced bugs.** Cluster by root cause/description. Rank clusters by heat: `reactions_total` descending, then `comments_count` descending, then oldest issue number first. Create **one worktree per cluster** from latest `upstream/main` and fix all issues in that cluster together.
-6. **Fix and open one PR per cluster.** Make the smallest fix on the owning code path, add a focused regression test, run the repository's standard targeted test command (in ragflow: `bash build.sh --test ./path/to/package/...`), format the changed files (e.g. `gofmt -w`), and verify the test fails before / passes after when feasible. Follow the repository PR template: summary, current state (entry point `file:line`, observed vs expected, root cause and target branch SHA), what changed, evidence (before/after commands and results, tests, anything not verified). Link every issue fixed (`Fixes #N`). Push the branch to your fork and open the PR against `main`; trigger CI per repository convention (ragflow uses the `ci` label). Do not merge in this mode; merging goes through §8/§9.
+6. **Fix and open one PR per cluster.** Make the smallest fix on the owning code path, add a focused regression test, run the repository's standard targeted test command (in ragflow: `bash build.sh --test ./path/to/package/...`), format the changed files (e.g. `gofmt -w`), and verify the test fails before / passes after when feasible. Follow the repository PR template: summary, current state (entry point `file:line`, observed vs expected, root cause and target branch SHA), what changed, evidence (before/after commands and results, tests, anything not verified). Link every issue fixed (`Fixes #N`). Push the branch to your fork and open the PR against `main`; trigger CI per repository convention (ragflow uses the `ci` label). Do not merge in this mode; merging goes through §9/§10.
 
-## 8. Linked-PR reconciliation
+## 9. Linked-PR reconciliation
 
 For issues referenced by PRs (from the current request or the bug round):
 
@@ -147,15 +180,17 @@ For issues referenced by PRs (from the current request or the bug round):
    - when still tied, prefer the smaller focused diff and the author who has been responsive.
    Close the losing PRs serially (2-second spacing, check open state first).
 4. **Take over kept PRs with no author activity for 7 days.** For each kept open PR, compute the PR author's last activity across author commits (ignore committer-only branch updates/rebases), issue/PR comments by the author, and reviews submitted by the author. If none is within the 7 days before now (UTC), take over and advance:
-   1. Create a worktree from `refs/pull/<n>/head` (fetch `upstream pull/<n>/head`), merge the latest `upstream/main`, resolve conflicts, fix failing tests/formatting, and run the relevant targeted tests.
-   2. Push to the author's fork branch when permitted (`maintainerCanModify` is true or maintainer rights allow): `git push https://github.com/<author>/ragflow.git HEAD:refs/heads/<branch>`. If pushing is not permitted, report the blocker and keep the work local; do not open a duplicate PR for the same issue.
-   3. Comment on the PR stating the takeover (author inactive for over 7 days) and summarizing the changes; add the `ci` label where CI is label-triggered (ragflow) and wait for CI.
-   4. Before merging, satisfy the merge gate in §9 on the current head; re-run the review whenever the head changes.
-   5. Squash-merge via the merge gate, then close linked issues with a comment citing the merged PR (partial fixes: comment and keep open).
+   1. Inspect PR state first: current head, conflicts/mergeability, CI, unresolved review or bot blocker threads, `maintainerCanModify`, and the author fork branch. Verify the remote branch head before pushing.
+   2. Create a worktree from `refs/pull/<n>/head` (fetch `upstream pull/<n>/head`) and update it onto the latest `upstream/main`. Prefer rebasing the PR commit(s) onto `upstream/main` when merging would drag thousands of unrelated upstream files through repository pre-commit hooks; resolve conflicts, format changed files, and never bypass hooks with `--no-verify`. When rewriting history, preserve the original author and add the maintainer as `Co-authored-by:`. Push to the author's fork branch only when permitted (`maintainerCanModify` is true or maintainer rights allow): `git push --force-with-lease=<branch>:<expected-old-sha> https://github.com/<author>/ragflow.git HEAD:refs/heads/<branch>`. If pushing is not permitted, report the blocker and keep the work local; do not open a duplicate PR for the same issue.
+   3. Fix the code and tests so the root cause is accurate. Refactor before review when metrics would block: run the handle-pr `review_metrics.py` helper with the trusted `jscpd` 5.4.4 binary; avoid increasing cyclomatic complexity of existing large functions (extract a small helper instead of adding branches inside the handler), remove exact/structural test clones with shared helpers, and reuse or consolidate existing implementations instead of adding parallel ones. Confirm before/after behavior by running the focused regression tests with the production fix temporarily reverted in a separate worktree; run the full touched package tests and formatting.
+   4. Update the PR description to the repository template: exact target base SHA, entry points (`file:line`), observed vs expected, corrected root cause (including middleware/request-copy mechanics when applicable), smallest complete change, deployment impact and out-of-scope items, and before/after evidence with revisions. Keep the commit message root cause accurate; validate the body with the repository PR quality script when available.
+   5. Comment on the PR stating the takeover (author inactive for over 7 days) and summarizing the changes; add the `ci` label where CI is label-triggered (ragflow) and wait for CI. Rerun an unrelated infrastructure failure at most once; report unresolved failures.
+   6. Before merging, satisfy the merge gate in §10 on the current head; re-run the review whenever the head changes. Respect the handle-pr review cooldown: avoid posting additional PR comments while waiting (your own recent comment defers detached review dispatch). After the cooldown, run the Phase 1 screen, prepare the reviewer state/prompt with the full contract, dispatch the detached reviewer with an explicit model, wait for its publication, and verify `APPROVED` on the exact current head.
+   7. Squash-merge via the merge gate, verify the merge commit message is a single line, then close linked issues with a comment citing the merged PR (partial fixes: comment and keep open). GitHub may leave a linked issue open even when the PR body says `Fixes #N`; verify state and close it explicitly. Reap reviewer state/worktrees afterward.
    If the author was active within 7 days, leave the PR to the author and report it as active.
 5. Report per issue: linked PRs and states, merged fixes closed, duplicates closed, active PRs left alone, takeovers pushed, review/CI state and merges.
 
-## 9. Merge gate and cross-cutting rules
+## 10. Merge gate and cross-cutting rules
 
 **Merge gate.** Never merge a PR unless the current head has passed a **handle-pr review-contract review** (the detached reviewer approved that head). Green CI or manually reading the diff does not substitute. After any push that changes the head, re-run the review contract on the new head. Use the `handle-pr` skill's review contract when it is installed.
 
