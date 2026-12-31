@@ -74,7 +74,13 @@ def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None
     data, reason = validate_candidate(repo, number, candidate)
     if not data:
         return None, reason
-    pr, entry = data["pr"], data["entry"]
+    pr = data["pr"]
+    entry = {
+        **data["entry"],
+        "changed_files": pr.get("changed_files") or 0,
+        "additions": pr.get("additions") or 0,
+        "deletions": pr.get("deletions") or 0,
+    }
     reason = phase2_static_reason(repo, entry)
     if reason:
         return None, reason
@@ -180,7 +186,11 @@ def render_text(result: dict) -> str:
         )
         lines.append(f"  #{item['number']}  {item['title']}  [approved {item['approved_at']}]")
         lines.append(f"    {item['url']}")
-        lines.append(f"    head {item['head_sha'][:9]}  {check_line}")
+        lines.append(
+            f"    head {item['head_sha'][:9]}  files {item.get('changed_files', 0)}"
+            f"  lines +{item.get('additions', 0)} -{item.get('deletions', 0)}"
+            f" (total {item.get('additions', 0) + item.get('deletions', 0)})  {check_line}"
+        )
     return "\n".join(lines).rstrip() + "\n"
 
 

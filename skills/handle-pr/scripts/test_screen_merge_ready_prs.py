@@ -241,5 +241,26 @@ print(("PASS " if _scope_ok else "FAIL ")
       + "Phase 2 candidate search uses reviewed-by only")
 results.append(_scope_ok)
 
+# --- Merge reminder size reporting -------------------------------------------
+_stub = Stub(
+    pr(changed_files=4, additions=12, deletions=3),
+    [review(ME, "APPROVED")],
+)
+common.api = _stub.api
+common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
+_size_entry, _ = p2.screen_pr("o/r", 1, ME, re.compile(common.DEFAULT_IGNORE_CHECK))
+_size_ok = bool(_size_entry) and (
+    _size_entry.get("changed_files") == 4
+    and _size_entry.get("additions") == 12
+    and _size_entry.get("deletions") == 3
+)
+_size_text = p2.render_text({
+    "repo": "o/r", "user": ME, "generated_at": "t",
+    "prs": [_size_entry] if _size_entry else [],
+})
+_size_ok = _size_ok and "files 4" in _size_text and "lines +12 -3 (total 15)" in _size_text
+print(("PASS " if _size_ok else "FAIL ") + "merge reminder reports changed files and line counts")
+results.append(_size_ok)
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
