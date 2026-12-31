@@ -158,6 +158,40 @@ def api(path: str, paginate: bool = False):
     return flat
 
 
+def _cached(cache: dict | None, key: str, loader):
+    if cache is not None and key in cache:
+        return cache[key]
+    value = loader()
+    if cache is not None:
+        cache[key] = value
+    return value
+
+
+def fetch_issue_comments(repo: str, number: int, cache: dict | None = None) -> list[dict]:
+    return _cached(
+        cache, "issue_comments",
+        lambda: api(f"repos/{repo}/issues/{number}/comments?per_page=100", paginate=True) or [],
+    )
+
+
+def fetch_review_comments(repo: str, number: int, cache: dict | None = None) -> list[dict]:
+    return _cached(
+        cache, "review_comments",
+        lambda: api(f"repos/{repo}/pulls/{number}/comments?per_page=100", paginate=True) or [],
+    )
+
+
+def fetch_reviews(repo: str, number: int) -> list[dict]:
+    return api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", paginate=True) or []
+
+
+def mine_reviews(reviews: list[dict], me: str) -> list[dict]:
+    return sorted(
+        [r for r in reviews if (r.get("user") or {}).get("login") == me],
+        key=lambda r: r.get("submitted_at") or "",
+    )
+
+
 def resolve_repo() -> str:
     """OWNER/REPO of the repo this working directory tracks.
 
@@ -198,18 +232,25 @@ def resolve_user() -> str:
 LIST_JSON = "number,title,url,headRefOid,isDraft,mergeable,labels,reviewRequests"
 
 
-def candidate_records(repo: str, me: str) -> dict[int, dict]:
-    """Union of `review-requested:me` and `reviewed-by:me`, deduplicated by number.
+CANDIDATE_KINDS = ("review-requested", "reviewed-by")
 
-    Uses `gh pr list --search`, which applies the qualifier server-side and
-    returns structured fields. `gh pr list` is capped by `--limit` and does not
-    paginate — the repo-wide pitfall of missing low-numbered PRs — but that only
-    applies when enumerating *all* open PRs; a reviewer-filtered set is small and
-    bounded, so a generous limit cannot truncate it. Anything that survives here
-    is still re-read from REST before it can be emitted.
+
+def candidate_records(
+    repo: str, me: str, kinds: tuple[str, ...] = CANDIDATE_KINDS
+) -> dict[int, dict]:
+    """Union of the requested search qualifiers, deduplicated by number.
+
+    Defaults to `review-requested:me` and `reviewed-by:me`. Uses `gh pr list
+    --search`, which applies the qualifier server-side and returns structured
+    fields. `gh pr list` is capped by `--limit` and does not paginate — the
+    repo-wide pitfall of missing low-numbered PRs — but that only applies when
+    enumerating *all* open PRs; a reviewer-filtered set is small and bounded, so
+    a generous limit cannot truncate it. Anything that survives here is still
+    re-read from REST before it can be emitted.
     """
     records: dict[int, dict] = {}
-    for qualifier in (f"review-requested:{me}", f"reviewed-by:{me}"):
+    for kind in kinds:
+        qualifier = f"{kind}:{me}"
         out = gh(
             [
                 "pr", "list", "--repo", repo, "--state", "open",
@@ -301,7 +342,8 @@ def collect_checks(repo: str, sha: str, ignore_re: "re.Pattern[str]") -> dict:
 
 
 def author_replies_since(
-    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict], author: str
+    repo: str, number: int, me: str, my_last_at: str, reviews: list[dict], author: str,
+    cache: dict | None = None
 ) -> list[dict]:
     """What the PR author said after my last review — issue comments, inline
     review comments, and the author's own review. Returned raw; the LLM judges
@@ -313,7 +355,7 @@ def author_replies_since(
     screen, not a knob — a round that also collected outside voices re-opens PRs
     whose author has said nothing and never closes them."""
     events: list[dict] = []
-    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+    for comment in fetch_issue_comments(repo, number, cache):
         if (comment.get("created_at") or "") > my_last_at:
             events.append(
                 {
@@ -324,7 +366,7 @@ def author_replies_since(
                     "body": comment.get("body") or "",
                 }
             )
-    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+    for comment in fetch_review_comments(repo, number, cache):
         if (comment.get("created_at") or "") > my_last_at:
             events.append(
                 {
@@ -358,7 +400,7 @@ def author_replies_since(
 
 
 def last_published_comment(
-    repo: str, number: int, me: str, reviews: list[dict]
+    repo: str, number: int, me: str, reviews: list[dict], cache: dict | None = None
 ) -> str | None:
     """Latest timestamp of a review or comment I published on this PR.
 
@@ -372,12 +414,12 @@ def last_published_comment(
             at = review.get("submitted_at") or ""
             if at > latest:
                 latest = at
-    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+    for comment in fetch_issue_comments(repo, number, cache):
         if ((comment.get("user") or {}).get("login")) == me:
             at = comment.get("created_at") or ""
             if at > latest:
                 latest = at
-    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+    for comment in fetch_review_comments(repo, number, cache):
         if ((comment.get("user") or {}).get("login")) == me:
             at = comment.get("created_at") or ""
             if at > latest:
@@ -394,7 +436,8 @@ def mentions_user(body: str, login: str) -> bool:
 
 
 def author_mention_since(
-    repo: str, number: int, me: str, since: str, reviews: list[dict], author: str
+    repo: str, number: int, me: str, since: str, reviews: list[dict], author: str,
+    cache: dict | None = None
 ) -> dict | None:
     """Earliest event by the PR author after `since` that explicitly mentions @me.
 
@@ -403,13 +446,13 @@ def author_mention_since(
     counts). Returns None when the author has not mentioned me since `since`.
     """
     events: list[dict] = []
-    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+    for comment in fetch_issue_comments(repo, number, cache):
         if (comment.get("created_at") or "") > since:
             events.append(_mention_event(
                 "issue-comment", _user_login(comment), comment.get("created_at"),
                 comment.get("html_url"), comment.get("body"),
             ))
-    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+    for comment in fetch_review_comments(repo, number, cache):
         if (comment.get("created_at") or "") > since:
             events.append(_mention_event(
                 "inline-comment", _user_login(comment), comment.get("created_at"),
@@ -452,9 +495,11 @@ GITHUB_COMMITTER_EMAIL = "noreply@github.com"
 GITHUB_MERGE_UPDATE = re.compile(r"(?m)^Merge branch '[^']+' into ")
 
 
-def pr_commits(repo: str, number: int) -> list[dict]:
-    commits = api(f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True)
-    return [c for c in commits or [] if isinstance(c, dict)]
+def pr_commits(repo: str, number: int, cache: dict | None = None) -> list[dict]:
+    def load():
+        commits = api(f"repos/{repo}/pulls/{number}/commits?per_page=100", paginate=True)
+        return [c for c in commits or [] if isinstance(c, dict)]
+    return _cached(cache, "commits", load)
 
 
 def commit_authored_at(commit: dict) -> str:
@@ -530,7 +575,8 @@ def _pr_changes_signature(repo: str, base_ref: str, head_sha: str):
 
 
 def head_moved_by_branch_update(
-    repo: str, number: int, base_ref: str, last_reviewed_sha: str, head_sha: str
+    repo: str, number: int, base_ref: str, last_reviewed_sha: str, head_sha: str,
+    cache: dict | None = None
 ) -> bool:
     """Whether the head moved without new author work, because the author ran
     GitHub's Update branch (merge or rebase of the base branch).
@@ -543,7 +589,7 @@ def head_moved_by_branch_update(
     """
     if not head_sha or not last_reviewed_sha:
         return False
-    commits = pr_commits(repo, number)
+    commits = pr_commits(repo, number, cache)
     shas = [c.get("sha") for c in commits]
     if head_sha not in shas:
         return False
@@ -558,7 +604,7 @@ def head_moved_by_branch_update(
 
 
 def author_last_action(
-    repo: str, number: int, author: str, reviews: list[dict]
+    repo: str, number: int, author: str, reviews: list[dict], cache: dict | None = None
 ) -> str | None:
     """Latest timestamp of an action by the PR author on this PR.
 
@@ -576,17 +622,17 @@ def author_last_action(
             at = review.get("submitted_at") or ""
             if at > latest:
                 latest = at
-    for comment in api(f"repos/{repo}/issues/{number}/comments", paginate=True):
+    for comment in fetch_issue_comments(repo, number, cache):
         if ((comment.get("user") or {}).get("login")) == author:
             at = comment.get("created_at") or ""
             if at > latest:
                 latest = at
-    for comment in api(f"repos/{repo}/pulls/{number}/comments", paginate=True):
+    for comment in fetch_review_comments(repo, number, cache):
         if ((comment.get("user") or {}).get("login")) == author:
             at = comment.get("created_at") or ""
             if at > latest:
                 latest = at
-    for commit in pr_commits(repo, number):
+    for commit in pr_commits(repo, number, cache):
         login = ((commit.get("author") or {}).get("login")) or ""
         if login and login != author:
             continue
@@ -638,10 +684,10 @@ def gate_reason(checks: dict, phase: str) -> str:
     return ""
 
 
-def prepare_candidate(
-    repo: str, number: int, me: str, ignore_re: "re.Pattern[str]", candidate: dict | None
+def validate_candidate(
+    repo: str, number: int, candidate: dict | None = None
 ) -> tuple[dict | None, str]:
-    """Common pre-check for one candidate.
+    """Authoritative PR read and cheap eligibility checks.
 
     `candidate` is the row from `gh pr list`. A confirmed draft/WIP title or
     conflict there is cheap proof, so those PRs are dropped without any further
@@ -668,24 +714,33 @@ def prepare_candidate(
     if pr.get("mergeable") is not True:
         return None, f"mergeable={pr.get('mergeable')}/{pr.get('mergeable_state')}"
 
-    entry = base_entry(pr)
-    reviews = api(f"repos/{repo}/pulls/{number}/reviews", paginate=True)
-    mine = sorted(
-        [r for r in reviews if (r.get("user") or {}).get("login") == me],
-        key=lambda r: r.get("submitted_at") or "",
-    )
-    checks = collect_checks(repo, entry["head_sha"], ignore_re)
-    return {
-        "pr": pr,
-        "entry": entry,
-        "reviews": reviews,
-        "mine": mine,
-        "checks": checks,
-    }, ""
+    return {"pr": pr, "entry": base_entry(pr)}, ""
+
+
+def prepare_candidate(
+    repo: str, number: int, me: str, ignore_re: "re.Pattern[str]", candidate: dict | None,
+    *, include_reviews: bool = True, include_checks: bool = True,
+) -> tuple[dict | None, str]:
+    """PR validation plus optional review and check reads.
+
+    Screens can defer the review/check reads until after their cheaper gates
+    reject the candidate, avoiding calls that would never be used.
+    """
+    data, reason = validate_candidate(repo, number, candidate)
+    if not data:
+        return None, reason
+    if include_reviews:
+        reviews = fetch_reviews(repo, number)
+        data["reviews"] = reviews
+        data["mine"] = mine_reviews(reviews, me)
+    if include_checks:
+        data["checks"] = collect_checks(repo, data["entry"]["head_sha"], ignore_re)
+    return data, ""
 
 
 def run_screen_cli(
-    *, phase: str, description: str, screen_fn, render_fn
+    *, phase: str, description: str, screen_fn, render_fn,
+    candidate_kinds: tuple[str, ...] = CANDIDATE_KINDS,
 ) -> None:
     """Run one screening script: parse flags, screen candidates, print result."""
     parser = argparse.ArgumentParser(description=description)
@@ -712,7 +767,7 @@ def run_screen_cli(
     me = resolve_user()
     ignore_re = re.compile(args.ignore_check)
 
-    records = candidate_records(repo, me)
+    records = candidate_records(repo, me, candidate_kinds)
     numbers = sorted(records)
     results: dict[int, tuple[dict | None, str]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:

@@ -41,7 +41,14 @@ sequence. Only `gh` (authenticated) and the Python standard library are needed.
 
 from __future__ import annotations
 
-from screen_common import gate_reason, prepare_candidate, run_screen_cli
+from screen_common import (
+    collect_checks,
+    fetch_reviews,
+    gate_reason,
+    mine_reviews,
+    run_screen_cli,
+    validate_candidate,
+)
 
 ENTERPRISE_REPO = "infiniflow-ai/ragflow_enterprise"
 
@@ -59,34 +66,39 @@ DESCRIPTION = (
 
 def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None = None):
     """Return (entry, skip_reason) for one Phase 2 candidate."""
-    data, reason = prepare_candidate(repo, number, me, ignore_re, candidate)
+    data, reason = validate_candidate(repo, number, candidate)
     if not data:
         return None, reason
-    return phase2_entry(
-        repo, data["pr"], data["entry"], me, data["reviews"], data["mine"], data["checks"]
-    )
+    pr, entry = data["pr"], data["entry"]
+    reason = phase2_static_reason(repo, entry)
+    if reason:
+        return None, reason
+    reviews = fetch_reviews(repo, number)
+    mine = mine_reviews(reviews, me)
+    approval, reason = phase2_review_gate(entry, me, reviews, mine)
+    if reason:
+        return None, reason
+    checks = collect_checks(repo, entry["head_sha"], ignore_re)
+    return phase2_finish(entry, approval, checks)
 
 
-def phase2_entry(
-    repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict
-) -> tuple[dict | None, str]:
-    """Merge-readiness is read from the approval marker alone.
-
-    Review bodies are never parsed for "blocking findings" text — mine or anyone
-    else's. COMMENTED reviews do not change approval state, so they are ignored
-    when selecting the latest state-changing review. A later APPROVED or
-    CHANGES_REQUESTED review on the current head determines readiness.
-    """
+def phase2_static_reason(repo: str, entry: dict) -> str:
     labels = set(entry["labels"])
     if SKIP_LABEL in labels:
-        return None, f"labeled {SKIP_LABEL}"
+        return f"labeled {SKIP_LABEL}"
     if entry.get("stacked_on"):
-        return None, f"stacked on #{entry['stacked_on']}"
+        return f"stacked on #{entry['stacked_on']}"
     if repo == ENTERPRISE_REPO:
         if not ({"ci", "merge_oss_ci"} & labels):
-            return None, "missing ci/merge_oss_ci label"
+            return "missing ci/merge_oss_ci label"
     elif "ci" not in labels:
-        return None, "missing ci label"
+        return "missing ci label"
+    return ""
+
+
+def phase2_review_gate(
+    entry: dict, me: str, reviews: list[dict], mine: list[dict]
+) -> tuple[dict | None, str]:
     if not mine:
         return None, "no review from me"
     head_reviews = [
@@ -130,14 +142,20 @@ def phase2_entry(
     )
     if blocking:
         return None, "another reviewer requested changes: " + ", ".join(blocking)
+    return {"last": last}, ""
 
+
+def phase2_finish(entry: dict, approval: dict, checks: dict) -> tuple[dict | None, str]:
     reason = gate_reason(checks, "2")
     if reason:
         return None, reason
     if checks["total"] == 0:
         return None, "no checks reported"
-
-    return {**entry, "approved_at": last.get("submitted_at"), "checks": checks}, ""
+    return {
+        **entry,
+        "approved_at": approval["last"].get("submitted_at"),
+        "checks": checks,
+    }, ""
 
 
 def render_text(result: dict) -> str:
@@ -164,6 +182,7 @@ def main() -> None:
         description=DESCRIPTION,
         screen_fn=screen_pr,
         render_fn=render_text,
+        candidate_kinds=("reviewed-by",),
     )
 
 

@@ -114,22 +114,25 @@ class Stub:
         self.inline_comments = inline_comments or []
         self.commits = commits or []
         self.compares = compares or {}
+        self.calls = []
 
     def api(self, path, paginate=False):
-        if "/compare/" in path:
-            sha = path.rsplit("...", 1)[-1]
+        self.calls.append(path)
+        raw = path.split("?", 1)[0]
+        if "/compare/" in raw:
+            sha = raw.rsplit("...", 1)[-1]
             return self.compares.get(sha)
-        if "/reviews" in path:
+        if "/reviews" in raw:
             return self.reviews
-        if "/issues/" in path and path.endswith("/comments"):
+        if "/issues/" in raw and raw.endswith("/comments"):
             return self.issue_comments
-        if path.endswith("/comments"):
+        if raw.endswith("/comments"):
             return self.inline_comments
-        if "check-runs" in path:
+        if "check-runs" in raw:
             return self.runs
-        if path.endswith("/status"):
+        if raw.endswith("/status"):
             return {"statuses": self.statuses}
-        if "/commits" in path:
+        if "/commits" in raw:
             return self.commits
         return self.pr_data
 
@@ -461,6 +464,37 @@ _deferred_ok = (
 )
 print(("PASS " if _deferred_ok else "FAIL ") + "cooldown deferral carries last-published and until fields")
 results.append(_deferred_ok)
+
+# --- API call dedup and lazy reads -------------------------------------------
+_ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
+_stub = Stub(
+    pr(requested_reviewers=[{"login": ME}]), [],
+    issue_comments=[comment("author", "2026-02-01T00:00:00Z", "@me fixed")],
+    inline_comments=[comment("author", "2026-02-01T00:01:00Z", "inline")],
+    commits=[commit("author", "2026-02-02T00:00:00Z", sha="h1")],
+)
+common.api = _stub.api
+common._api_optional = lambda path: None
+common.resolve_merge_base = lambda number, base_ref, base_sha, head_sha: "mb1"
+p1.screen_pr("o/r", 1, ME, _ignore)
+_issue_calls = sum(1 for c in _stub.calls if "/issues/" in c and "/comments" in c)
+_inline_calls = sum(1 for c in _stub.calls if "/pulls/1/comments" in c)
+_commit_calls = sum(1 for c in _stub.calls if "/pulls/1/commits" in c)
+_dedup_ok = _issue_calls == 1 and _inline_calls == 1 and _commit_calls == 1
+print(("PASS " if _dedup_ok else "FAIL ")
+      + f"comments and commits are fetched once per screened PR (issue={_issue_calls} inline={_inline_calls} commits={_commit_calls})")
+results.append(_dedup_ok)
+
+_stub2 = Stub(
+    pr(requested_reviewers=[{"login": ME}]), [],
+    runs=[run(conclusion="failure")],
+)
+common.api = _stub2.api
+p1.screen_pr("o/r", 1, ME, _ignore)
+_lazy_ok = not any("/reviews" in c for c in _stub2.calls)
+print(("PASS " if _lazy_ok else "FAIL ")
+      + "failing check is rejected before reviews are fetched")
+results.append(_lazy_ok)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

@@ -46,9 +46,11 @@ from screen_common import (
     author_mention_since,
     author_replies_since,
     changeset,
+    fetch_reviews,
     gate_reason,
     head_moved_by_branch_update,
     last_published_comment,
+    mine_reviews,
     prepare_candidate,
     run_screen_cli,
 )
@@ -78,7 +80,8 @@ def _format_utc(dt: datetime) -> str:
 
 
 def cooldown_deferral(
-    repo: str, number: int, me: str, author: str, reviews: list[dict], now: datetime
+    repo: str, number: int, me: str, author: str, reviews: list[dict], now: datetime,
+    cache: dict | None = None
 ) -> dict | None:
     """Defer dispatch while my last published comment is fresh.
 
@@ -86,13 +89,13 @@ def cooldown_deferral(
     published review or comment on the PR, or as soon as the author explicitly
     @mentions me after that comment. Returns the deferral fields or None.
     """
-    last_at = last_published_comment(repo, number, me, reviews)
+    last_at = last_published_comment(repo, number, me, reviews, cache)
     last_dt = _parse_utc(last_at)
     if last_dt is None:
         return None
     if now - last_dt >= COOLDOWN:
         return None
-    if author_mention_since(repo, number, me, last_at, reviews, author):
+    if author_mention_since(repo, number, me, last_at, reviews, author, cache):
         return None
     return {
         "deferred": "cooldown",
@@ -103,18 +106,26 @@ def cooldown_deferral(
 
 def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None = None, now: datetime | None = None):
     """Return (entry, skip_reason) for one Phase 1 candidate."""
-    data, reason = prepare_candidate(repo, number, me, ignore_re, candidate)
+    data, reason = prepare_candidate(
+        repo, number, me, ignore_re, candidate,
+        include_reviews=False, include_checks=True,
+    )
     if not data:
         return None, reason
+    reason = gate_reason(data["checks"], "1")
+    if reason:
+        return None, reason
+    reviews = fetch_reviews(repo, number)
+    mine = mine_reviews(reviews, me)
     return phase1_entry(
-        repo, data["pr"], data["entry"], me, data["reviews"], data["mine"], data["checks"],
-        now=now,
+        repo, data["pr"], data["entry"], me, reviews, mine, data["checks"],
+        now=now, cache={},
     )
 
 
 def phase1_entry(
     repo: str, pr: dict, entry: dict, me: str, reviews: list[dict], mine: list[dict], checks: dict,
-    now: datetime | None = None,
+    now: datetime | None = None, cache: dict | None = None,
 ) -> tuple[dict | None, str]:
     reason = gate_reason(checks, "1")
     if reason:
@@ -128,12 +139,12 @@ def phase1_entry(
         nonlocal last_action, last_action_loaded
         if not last_action_loaded:
             last_action = author_last_action(
-                repo, pr.get("number"), entry["author"], reviews
+                repo, pr.get("number"), entry["author"], reviews, cache
             )
             last_action_loaded = True
         out = {**data, "author_last_action_at": last_action}
         deferral = cooldown_deferral(
-            repo, pr.get("number"), me, entry["author"], reviews, now
+            repo, pr.get("number"), me, entry["author"], reviews, now, cache
         )
         if deferral:
             out.update(deferral)
@@ -183,7 +194,7 @@ def phase1_entry(
         # reason as below: classifying it is the reviewer's job, not the
         # script's.
         others = author_replies_since(
-            repo, pr.get("number"), me, "", reviews, entry["author"]
+            repo, pr.get("number"), me, "", reviews, entry["author"], cache
         )
         return emit({
             **entry,
@@ -203,7 +214,7 @@ def phase1_entry(
         pr.get("number"), entry["base_ref"], entry["base_sha"], entry["head_sha"], last_sha
     )
     others = author_replies_since(
-        repo, pr.get("number"), me, my_last_at, reviews, entry["author"]
+        repo, pr.get("number"), me, my_last_at, reviews, entry["author"], cache
     )
     if others:
         return emit({
@@ -224,7 +235,8 @@ def phase1_entry(
     # without author work, so it does not trigger a review.
     if (last_sha or "") != entry["head_sha"]:
         if head_moved_by_branch_update(
-            repo, pr.get("number"), entry["base_ref"], last_sha or "", entry["head_sha"]
+            repo, pr.get("number"), entry["base_ref"], last_sha or "", entry["head_sha"],
+            cache,
         ):
             return None, "head moved only by Update branch"
         return emit({

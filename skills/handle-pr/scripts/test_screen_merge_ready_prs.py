@@ -74,17 +74,20 @@ class Stub:
         self.statuses = statuses or []
         self.issue_comments = issue_comments or []
         self.inline_comments = inline_comments or []
+        self.calls = []
 
     def api(self, path, paginate=False):
-        if "/reviews" in path:
+        self.calls.append(path)
+        raw = path.split("?", 1)[0]
+        if "/reviews" in raw:
             return self.reviews
-        if "/issues/" in path and path.endswith("/comments"):
+        if "/issues/" in raw and raw.endswith("/comments"):
             return self.issue_comments
-        if path.endswith("/comments"):
+        if raw.endswith("/comments"):
             return self.inline_comments
-        if "check-runs" in path:
+        if "check-runs" in raw:
             return self.runs
-        if path.endswith("/status"):
+        if raw.endswith("/status"):
             return {"statuses": self.statuses}
         return self.pr_data
 
@@ -186,6 +189,43 @@ check("ignore coderabbit status context",
 check("legacy status failure blocks",
       pr(), [review(ME, "APPROVED")], False,
       statuses=[{"context": "buildkite", "state": "failure", "updated_at": "2026-01-02T00:00:00Z"}])
+
+# --- API call reductions ------------------------------------------------------
+_ignore = re.compile(common.DEFAULT_IGNORE_CHECK)
+_stub = Stub(pr(labels=[]), [review(ME, "APPROVED")])
+common.api = _stub.api
+p2.screen_pr("o/r", 1, ME, _ignore)
+_lazy_ok = not any(
+    "check-runs" in c or c.endswith("/status") or "/reviews" in c
+    for c in _stub.calls
+)
+print(("PASS " if _lazy_ok else "FAIL ")
+      + "missing ci label is rejected before review and check reads")
+results.append(_lazy_ok)
+
+_stub2 = Stub(pr(), [review("other", "CHANGES_REQUESTED")])
+common.api = _stub2.api
+p2.screen_pr("o/r", 1, ME, _ignore)
+_lazy_ok2 = not any("check-runs" in c or c.endswith("/status") for c in _stub2.calls)
+print(("PASS " if _lazy_ok2 else "FAIL ")
+      + "review gate rejects before check reads")
+results.append(_lazy_ok2)
+
+_searches = []
+_orig_gh = common.gh
+common.gh = lambda args: (_searches.append(args), "[]")[1]
+try:
+    common.candidate_records("o/r", ME, ("reviewed-by",))
+finally:
+    common.gh = _orig_gh
+_scope_ok = (
+    len(_searches) == 1
+    and "reviewed-by:me" in _searches[0]
+    and not any("review-requested" in a for a in _searches[0])
+)
+print(("PASS " if _scope_ok else "FAIL ")
+      + "Phase 2 candidate search uses reviewed-by only")
+results.append(_scope_ok)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
