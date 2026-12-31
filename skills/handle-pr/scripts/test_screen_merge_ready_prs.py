@@ -164,8 +164,11 @@ check("wip title is case-insensitive",
       pr(title="wip: still drafting"), [review(ME, "APPROVED")], False)
 check("title with wip inside a word is not WIP",
       pr(title="swipe gesture support"), [review(ME, "APPROVED")], True)
-check("CE title is merge-ready like any other",
+check("CE in title is merge-ready like any other",
       pr(title="feat: add CE connector"), [review(ME, "APPROVED")], True)
+check("oss_changes_ci label is skipped",
+      pr(labels=[{"name": "ci"}, {"name": "oss_changes_ci"}]),
+      [review(ME, "APPROVED")], False, "labeled oss_changes_ci")
 check("stacked-on is never a merge reminder",
       pr(body="Stacked on #20856. Until that merges, this diff includes it."),
       [review(ME, "APPROVED")], False,

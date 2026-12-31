@@ -7,6 +7,7 @@ Selection algorithm (computed, not judged):
   drop any candidate that is a draft, has "WIP" in the title (treated like a
   draft), conflicts, or has a failing or pending check
   Phase 2 (merge-ready) keeps a candidate when
+      - it carries no `oss_changes_ci` label,
       - its body does not declare it stacked on another PR (`stacked_on` set):
         a stacked PR carries its parent's diff, so merging it lands two PRs at
         once,
@@ -44,9 +45,13 @@ from screen_common import gate_reason, prepare_candidate, run_screen_cli
 
 ENTERPRISE_REPO = "infiniflow-ai/ragflow_enterprise"
 
+# Merge reminders skip PRs labelled for OSS-change CI.
+SKIP_LABEL = "oss_changes_ci"
+
 DESCRIPTION = (
     "Screen GitHub PRs for Phase 2 (merge-ready): approved by me on the current "
-    "head, labelled ci, with no failing or pending checks and not stacked. The "
+    "head, labelled ci without oss_changes_ci, with no failing or pending "
+    "checks and not stacked. The "
     "repository comes from the working directory (upstream, else origin remote) "
     "and the account from the authenticated gh session."
 )
@@ -72,9 +77,11 @@ def phase2_entry(
     when selecting the latest state-changing review. A later APPROVED or
     CHANGES_REQUESTED review on the current head determines readiness.
     """
+    labels = set(entry["labels"])
+    if SKIP_LABEL in labels:
+        return None, f"labeled {SKIP_LABEL}"
     if entry.get("stacked_on"):
         return None, f"stacked on #{entry['stacked_on']}"
-    labels = set(entry["labels"])
     if repo == ENTERPRISE_REPO:
         if not ({"ci", "merge_oss_ci"} & labels):
             return None, "missing ci/merge_oss_ci label"
