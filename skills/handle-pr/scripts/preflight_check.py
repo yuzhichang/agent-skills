@@ -61,8 +61,8 @@ def check() -> list[dict]:
         except (OSError, subprocess.SubprocessError) as exc:
             ok = False
             version = str(exc)
-    add("jscpd 5.4.4", ok and version.encode() == JSCPD_VERSION,
-        f"{jscpd} ({version or 'not found'})")
+    add("jscpd", ok and version.encode() == JSCPD_VERSION,
+        "ready" if ok and version.encode() == JSCPD_VERSION else "not found or unsupported")
 
     ocr_found = None
     for root in OCR_SKILL_ROOTS:

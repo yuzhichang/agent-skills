@@ -19,7 +19,7 @@ The orchestrator handles screening, session ownership, cleanup and reporting. Du
 
 ## Prerequisites
 
-The skill needs `python3`, `git`, `gh` (authenticated), `jq`, `systemctl --user` / `systemd-run --user`, one of the CodeBuddy or Codex agent CLIs, `jscpd` 5.4.4 at `~/.local/bin/jscpd` (override with `HANDLE_PR_JSCPD`), and the `open-code-review-delegate` skill. Check them before a round:
+The skill needs `python3`, `git`, `gh` (authenticated), `jq`, `systemctl --user` / `systemd-run --user`, one of the CodeBuddy or Codex agent CLIs, `jscpd`, and the `open-code-review-delegate` skill. Check them before a round:
 
 ```bash
 python3 "$skill_dir/scripts/preflight_check.py"
