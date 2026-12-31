@@ -8,6 +8,7 @@ Selection algorithm (computed, not judged):
   draft), conflicts, or has a failing or pending check
   Phase 2 (merge-ready) keeps a candidate when
       - it carries no `oss_changes_ci` label,
+      - its title does not carry a `CE`, `EE` or `WIP` token,
       - its body does not declare it stacked on another PR (`stacked_on` set):
         a stacked PR carries its parent's diff, so merging it lands two PRs at
         once,
@@ -41,6 +42,8 @@ sequence. Only `gh` (authenticated) and the Python standard library are needed.
 
 from __future__ import annotations
 
+import re
+
 from screen_common import (
     collect_checks,
     fetch_reviews,
@@ -52,8 +55,10 @@ from screen_common import (
 
 ENTERPRISE_REPO = "infiniflow-ai/ragflow_enterprise"
 
-# Merge reminders skip PRs labelled for OSS-change CI.
+# Merge reminders skip PRs labelled for OSS-change CI or marked for a
+# different edition/state by a token in the title.
 SKIP_LABEL = "oss_changes_ci"
+SKIP_TITLE = re.compile(r"(?i)\b(?:CE|EE|WIP)\b")
 
 DESCRIPTION = (
     "Screen GitHub PRs for Phase 2 (merge-ready): approved by me on the current "
@@ -83,6 +88,9 @@ def screen_pr(repo: str, number: int, me: str, ignore_re, candidate: dict | None
 
 
 def phase2_static_reason(repo: str, entry: dict) -> str:
+    title_match = SKIP_TITLE.search(entry.get("title") or "")
+    if title_match:
+        return f"title contains {title_match.group(0).upper()}"
     labels = set(entry["labels"])
     if SKIP_LABEL in labels:
         return f"labeled {SKIP_LABEL}"

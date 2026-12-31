@@ -167,8 +167,22 @@ check("wip title is case-insensitive",
       pr(title="wip: still drafting"), [review(ME, "APPROVED")], False)
 check("title with wip inside a word is not WIP",
       pr(title="swipe gesture support"), [review(ME, "APPROVED")], True)
-check("CE in title is merge-ready like any other",
-      pr(title="feat: add CE connector"), [review(ME, "APPROVED")], True)
+check("CE in title is skipped",
+      pr(title="feat: add CE connector"), [review(ME, "APPROVED")], False,
+      "title contains CE")
+check("bracketed CE is skipped",
+      pr(title="fix: parser [CE]"), [review(ME, "APPROVED")], False,
+      "title contains CE")
+check("EE in title is skipped",
+      pr(title="feat: enterprise EE connector"), [review(ME, "APPROVED")], False,
+      "title contains EE")
+check("lowercase ce token is skipped",
+      pr(title="fix: ce parser"), [review(ME, "APPROVED")], False,
+      "title contains CE")
+check("ce inside a word is not skipped",
+      pr(title="fix: device source selection"), [review(ME, "APPROVED")], True)
+check("ee inside a word is not skipped",
+      pr(title="fix: employee settings"), [review(ME, "APPROVED")], True)
 check("oss_changes_ci label is skipped",
       pr(labels=[{"name": "ci"}, {"name": "oss_changes_ci"}]),
       [review(ME, "APPROVED")], False, "labeled oss_changes_ci")
